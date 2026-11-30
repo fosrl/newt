@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -40,9 +41,14 @@ type netTun struct {
 	events         chan tun.Event
 	notifyHandle   *channel.NotificationHandle
 	incomingPacket chan *buffer.View
-	mtu            int
-	dnsServers     []netip.Addr
-	hasV4, hasV6   bool
+	// closed is closed by Close. incomingPacket itself is never closed:
+	// WriteNotify sends on it from gVisor goroutines that can still be
+	// running during and after Close, and a send on a closed channel panics.
+	closed       chan struct{}
+	closeOnce    sync.Once
+	mtu          int
+	dnsServers   []netip.Addr
+	hasV4, hasV6 bool
 	// TODO: LETS NOT KEEP THIS ON THE TUN AND MOVE IT BUT WE CAN KEEP IT FOR NOW
 	proxyHandler *ProxyHandler // Handles promiscuous mode packet processing
 }
@@ -54,9 +60,14 @@ type NetTunOptions struct {
 	EnableTCPProxy  bool
 	EnableUDPProxy  bool
 	EnableICMPProxy bool
+	// EnableTCPRACK turns gVisor's RACK loss detection back on. It is off by
+	// default; see configureTCP.
+	EnableTCPRACK bool
 }
 
-// CreateNetTUN creates a new TUN device with netstack without proxying
+// CreateNetTUN creates a new TUN device with netstack and TCP, UDP and ICMP
+// proxying. For a netstack without proxying, use CreateNetTUNWithOptions with
+// NetTunOptions{}.
 func CreateNetTUN(localAddresses, dnsServers []netip.Addr, mtu int) (tun.Device, *Net, error) {
 	return CreateNetTUNWithOptions(localAddresses, dnsServers, mtu, NetTunOptions{
 		EnableTCPProxy:  true,
@@ -77,6 +88,7 @@ func CreateNetTUNWithOptions(localAddresses, dnsServers []netip.Addr, mtu int, o
 		stack:          stack.New(stackOpts),
 		events:         make(chan tun.Event, 10),
 		incomingPacket: make(chan *buffer.View),
+		closed:         make(chan struct{}),
 		dnsServers:     dnsServers,
 		mtu:            mtu,
 	}
@@ -89,20 +101,19 @@ func CreateNetTUNWithOptions(localAddresses, dnsServers []netip.Addr, mtu int, o
 			EnableUDP:  options.EnableUDPProxy,
 			EnableICMP: options.EnableICMPProxy,
 			MTU:        mtu,
+			EnableRACK: options.EnableTCPRACK,
 		})
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to create proxy handler: %v", err)
 		}
 	}
 
-	sackEnabledOpt := tcpip.TCPSACKEnabled(true) // TCP SACK is enabled by default
-	tcpipErr := dev.stack.SetTransportProtocolOption(tcp.ProtocolNumber, &sackEnabledOpt)
-	if tcpipErr != nil {
-		return nil, nil, fmt.Errorf("could not enable TCP SACK: %v", tcpipErr)
+	if err := configureTCP(dev.stack, options.EnableTCPRACK); err != nil {
+		return nil, nil, err
 	}
 	// Create NIC 1 (main interface, no promiscuous mode)
 	dev.notifyHandle = dev.ep.AddNotify(dev)
-	tcpipErr = dev.stack.CreateNIC(1, dev.ep)
+	tcpipErr := dev.stack.CreateNIC(1, dev.ep)
 	if tcpipErr != nil {
 		return nil, nil, fmt.Errorf("CreateNIC: %v", tcpipErr)
 	}
@@ -114,8 +125,12 @@ func CreateNetTUNWithOptions(localAddresses, dnsServers []netip.Addr, mtu int, o
 		}
 	}
 
-	if err := dev.stack.SetForwardingDefaultAndAllNICs(ipv4.ProtocolNumber, true); err != nil {
-		return nil, nil, fmt.Errorf("set ipv4 forwarding: %s", err)
+	// Forwarding is for the proxy. Without one, as in the main tunnel, it
+	// stays off, as in wireguard-go's netstack.
+	if dev.proxyHandler != nil {
+		if err := dev.stack.SetForwardingDefaultAndAllNICs(ipv4.ProtocolNumber, true); err != nil {
+			return nil, nil, fmt.Errorf("set ipv4 forwarding: %s", err)
+		}
 	}
 
 	for _, ip := range localAddresses {
@@ -139,6 +154,9 @@ func CreateNetTUNWithOptions(localAddresses, dnsServers []netip.Addr, mtu int, o
 			dev.hasV6 = true
 		}
 	}
+	// Packets to our own addresses belong to the main stack, not the proxy.
+	dev.proxyHandler.SetLocalAddresses(localAddresses)
+
 	if dev.hasV4 {
 		dev.stack.AddRoute(tcpip.Route{Destination: header.IPv4EmptySubnet, NIC: 1})
 	}
@@ -163,8 +181,10 @@ func (tun *netTun) Events() <-chan tun.Event {
 }
 
 func (tun *netTun) Read(buf [][]byte, sizes []int, offset int) (int, error) {
-	view, ok := <-tun.incomingPacket
-	if !ok {
+	var view *buffer.View
+	select {
+	case view = <-tun.incomingPacket:
+	case <-tun.closed:
 		return 0, os.ErrClosed
 	}
 
@@ -198,8 +218,12 @@ func (tun *netTun) Write(buf [][]byte, offset int) (int, error) {
 		case 6:
 			tun.ep.InjectInbound(header.IPv6ProtocolNumber, pkb)
 		default:
+			pkb.DecRef()
 			return 0, syscall.EAFNOSUPPORT
 		}
+		// The stack clones anything it retains, so release our reference so
+		// the buffer goes back to gVisor's pool instead of leaking per packet.
+		pkb.DecRef()
 	}
 	return len(buf), nil
 }
@@ -210,7 +234,7 @@ func (tun *netTun) WriteNotify() {
 	if pkt != nil {
 		view := pkt.ToView()
 		pkt.DecRef()
-		tun.incomingPacket <- view
+		tun.sendIncoming(view)
 		return
 	}
 
@@ -219,13 +243,32 @@ func (tun *netTun) WriteNotify() {
 	if tun.proxyHandler != nil {
 		view := tun.proxyHandler.ReadOutgoingPacket()
 		if view != nil {
-			tun.incomingPacket <- view
+			tun.sendIncoming(view)
 			return
 		}
 	}
 }
 
+// sendIncoming hands a packet to Read, or drops it once the device is closed
+// so gVisor goroutines never block forever on a reader that has gone away.
+func (tun *netTun) sendIncoming(view *buffer.View) {
+	select {
+	case tun.incomingPacket <- view:
+	case <-tun.closed:
+		view.Release()
+	}
+}
+
 func (tun *netTun) Close() error {
+	tun.closeOnce.Do(tun.close)
+	return nil
+}
+
+func (tun *netTun) close() {
+	// Signal first so WriteNotify calls made while tearing down the stack
+	// below return instead of blocking on Read.
+	close(tun.closed)
+
 	tun.stack.RemoveNIC(1)
 
 	tun.stack.Close()
@@ -240,12 +283,6 @@ func (tun *netTun) Close() error {
 	if tun.events != nil {
 		close(tun.events)
 	}
-
-	if tun.incomingPacket != nil {
-		close(tun.incomingPacket)
-	}
-
-	return nil
 }
 
 func (tun *netTun) MTU() (int, error) {
@@ -370,6 +407,24 @@ func (net *Net) ReplaceProxySubnetRules(rules []SubnetRule) {
 	tun := (*netTun)(net)
 	if tun.proxyHandler != nil {
 		tun.proxyHandler.ReplaceAllSubnetRules(rules)
+	}
+}
+
+// ReplaceClientIdentities replaces the full set of client identities used by
+// the HTTP proxy to set Remote-* headers.
+func (net *Net) ReplaceClientIdentities(ids []ClientIdentity) {
+	tun := (*netTun)(net)
+	if tun.proxyHandler != nil {
+		tun.proxyHandler.ReplaceClientIdentities(ids)
+	}
+}
+
+// AddClientIdentities adds or overwrites client identities used by the HTTP
+// proxy to set Remote-* headers.
+func (net *Net) AddClientIdentities(ids []ClientIdentity) {
+	tun := (*netTun)(net)
+	if tun.proxyHandler != nil {
+		tun.proxyHandler.AddClientIdentities(ids)
 	}
 }
 

@@ -5,8 +5,10 @@ import "time"
 // Config holds all runtime configuration for a Newt instance.
 type Config struct {
 	// Build info
-	Version  string
-	Platform string
+	Version      string
+	Platform     string
+	Agent        string
+	AgentVersion string
 
 	// Logging
 	LogLevel string
@@ -29,6 +31,11 @@ type Config struct {
 	NativeMainInterfaceName string
 	NoCloud                 bool
 	PreferEndpoint          string
+	LocalEndpointInterfaces []string
+	// LocalEndpoints are extra IPs (or IP:port) where this site can be
+	// reached, advertised alongside the auto-discovered local endpoints.
+	// A bare IP uses the WireGuard listen port.
+	LocalEndpoints []string
 
 	// Timing
 	PingInterval        time.Duration
@@ -38,6 +45,7 @@ type Config struct {
 	// Features
 	DisableClients            bool
 	DisableSSH                bool
+	EnableTCPRACK             bool
 	EnforceHealthcheckCert    bool
 	HealthFile                string
 	BlueprintFile             string

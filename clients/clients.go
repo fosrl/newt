@@ -28,17 +28,18 @@ import (
 	"github.com/fosrl/newt/wgtester"
 	"golang.zx2c4.com/wireguard/device"
 	"golang.zx2c4.com/wireguard/tun"
-	"golang.zx2c4.com/wireguard/tun/netstack"
 	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 
 	"github.com/fosrl/newt/internal/telemetry"
 )
 
 type WgConfig struct {
-	IpAddress string   `json:"ipAddress"`
-	Peers     []Peer   `json:"peers"`
-	Targets   []Target `json:"targets"`
-	ChainId   string   `json:"chainId"`
+	IpAddress        string                     `json:"ipAddress"`
+	Peers            []Peer                     `json:"peers"`
+	Targets          []Target                   `json:"targets"`
+	Certs            []CertData                 `json:"certs"`
+	ClientIdentities []netstack2.ClientIdentity `json:"clientIdentities"`
+	ChainId          string                     `json:"chainId"`
 }
 
 type Target struct {
@@ -53,6 +54,23 @@ type Target struct {
 	HTTPTargets    []netstack2.HTTPTarget `json:"httpTargets,omitempty"` // for http protocol, list of downstream services to load balance across
 	TLSCert        string                 `json:"tlsCert,omitempty"`     // PEM-encoded certificate for incoming HTTPS termination
 	TLSKey         string                 `json:"tlsKey,omitempty"`      // PEM-encoded private key for incoming HTTPS termination
+	TLSCertID      string                 `json:"tlsCertId,omitempty"`   // references an entry in the sync message's Certs list instead of inlining TLSCert/TLSKey
+}
+
+// CertData is a single shared TLS certificate/key pair, referenced by ID from
+// one or more Targets via TLSCertID. Sent once per sync message so that many
+// targets backed by the same certificate (e.g. a wildcard cert) don't each
+// carry a full copy of the PEM data.
+type CertData struct {
+	ID   string `json:"id"`
+	Cert string `json:"cert"`
+	Key  string `json:"key"`
+}
+
+// CertPair holds the resolved PEM certificate/key material for a CertData entry.
+type CertPair struct {
+	Cert string
+	Key  string
 }
 
 type PortRange struct {
@@ -80,20 +98,22 @@ type PeerReading struct {
 }
 
 type WireGuardService struct {
-	interfaceName        string
-	mtu                  int
-	client               *websocket.Client
-	config               WgConfig
-	key                  wgtypes.Key
-	newtId               string
-	lastReadings         map[string]PeerReading
-	mu                   sync.Mutex
-	Port                 uint16
-	host                 string
-	serverPubKey         string
-	token                string
-	stopGetConfig        func()
-	pendingConfigChainId string
+	interfaceName           string
+	localEndpointInterfaces []string
+	extraLocalEndpoints     []string
+	mtu                     int
+	client                  *websocket.Client
+	config                  WgConfig
+	key                     wgtypes.Key
+	newtId                  string
+	lastReadings            map[string]PeerReading
+	mu                      sync.Mutex
+	Port                    uint16
+	host                    string
+	serverPubKey            string
+	token                   string
+	stopGetConfig           func()
+	pendingConfigChainId    string
 	// Netstack fields
 	tun    tun.Device
 	tnet   *netstack2.Net
@@ -103,7 +123,10 @@ type WireGuardService struct {
 	onNetstackReady func(*netstack2.Net)
 	// Callback for when netstack is closed
 	onNetstackClose func()
-	othertnet       *netstack.Net
+	othertnet       *netstack2.Net
+	// enableTCPRACK turns gVisor's RACK loss detection back on in the
+	// client tunnel's netstack (--enable-tcp-rack).
+	enableTCPRACK bool
 	// Proxy manager for tunnel
 	TunnelIP string
 	// Shared bind and holepunch manager
@@ -111,8 +134,9 @@ type WireGuardService struct {
 	holePunchManager   *holepunch.Manager
 	useNativeInterface bool
 	// SSH server running on the clients' netstack
-	sshServer *sshServerHandle
-	credStore *nativessh.CredentialStore
+	sshServer     *sshServerHandle
+	credStore     *nativessh.CredentialStore
+	sshSessionLog *nativessh.SessionLogger
 	// Direct UDP relay from main tunnel to clients' WireGuard
 	directRelayStop    chan struct{}
 	directRelayWg      sync.WaitGroup
@@ -122,6 +146,11 @@ type WireGuardService struct {
 
 	// connection blocking: when true, all new incoming connections are dropped
 	blocked atomic.Bool
+
+	// certs resolves TLSCertID references on incoming Targets to their PEM
+	// cert/key material. Replaced wholesale on every full sync.
+	certs   map[string]CertPair
+	certsMu sync.RWMutex
 }
 
 // generateChainId generates a random chain ID for deduplicating round-trip messages.
@@ -131,7 +160,7 @@ func generateChainId() string {
 	return hex.EncodeToString(b)
 }
 
-func NewWireGuardService(interfaceName string, port uint16, mtu int, host string, newtId string, wsClient *websocket.Client, dns string, useNativeInterface bool) (*WireGuardService, error) {
+func NewWireGuardService(interfaceName string, port uint16, mtu int, host string, newtId string, wsClient *websocket.Client, dns string, useNativeInterface bool, localEndpointInterfaces []string, extraLocalEndpoints []string) (*WireGuardService, error) {
 	key, err := wgtypes.GeneratePrivateKey()
 	if err != nil {
 		return nil, fmt.Errorf("failed to generate private key: %v", err)
@@ -172,17 +201,19 @@ func NewWireGuardService(interfaceName string, port uint16, mtu int, host string
 	dnsAddrs := []netip.Addr{netip.MustParseAddr(dns)}
 
 	service := &WireGuardService{
-		interfaceName:      interfaceName,
-		mtu:                mtu,
-		client:             wsClient,
-		key:                key,
-		newtId:             newtId,
-		host:               host,
-		lastReadings:       make(map[string]PeerReading),
-		Port:               port,
-		dns:                dnsAddrs,
-		sharedBind:         sharedBind,
-		useNativeInterface: useNativeInterface,
+		interfaceName:           interfaceName,
+		localEndpointInterfaces: localEndpointInterfaces,
+		extraLocalEndpoints:     extraLocalEndpoints,
+		mtu:                     mtu,
+		client:                  wsClient,
+		key:                     key,
+		newtId:                  newtId,
+		host:                    host,
+		lastReadings:            make(map[string]PeerReading),
+		Port:                    port,
+		dns:                     dnsAddrs,
+		sharedBind:              sharedBind,
+		useNativeInterface:      useNativeInterface,
 	}
 
 	// Create the holepunch manager
@@ -196,6 +227,9 @@ func NewWireGuardService(interfaceName string, port uint16, mtu int, host string
 	wsClient.RegisterHandler("newt/wg/targets/add", service.handleAddTarget)
 	wsClient.RegisterHandler("newt/wg/targets/remove", service.handleRemoveTarget)
 	wsClient.RegisterHandler("newt/wg/targets/update", service.handleUpdateTarget)
+	wsClient.RegisterHandler("newt/certs/add", service.handleAddCerts)
+	wsClient.RegisterHandler("newt/certs/remove", service.handleRemoveCerts)
+	wsClient.RegisterHandler("newt/wg/client-identities/add", service.handleAddClientIdentities)
 
 	return service, nil
 }
@@ -207,6 +241,13 @@ func (s *WireGuardService) SetCredentialStore(store *nativessh.CredentialStore) 
 	s.credStore = store
 }
 
+// SetSessionLogger sets the logger that records sessions and commands on the
+// native SSH server. Like SetCredentialStore it must be called before the
+// netstack is configured. The caller owns the logger and closes it.
+func (s *WireGuardService) SetSessionLogger(l *nativessh.SessionLogger) {
+	s.sshSessionLog = l
+}
+
 // ReportRTT allows reporting native RTTs to telemetry, rate-limited externally.
 func (s *WireGuardService) ReportRTT(seconds float64) {
 	if s.serverPubKey == "" {
@@ -215,8 +256,15 @@ func (s *WireGuardService) ReportRTT(seconds float64) {
 	telemetry.ObserveTunnelLatency(context.Background(), s.serverPubKey, "wireguard", seconds)
 }
 
-func (s *WireGuardService) SetOthertnet(tnet *netstack.Net) {
+func (s *WireGuardService) SetOthertnet(tnet *netstack2.Net) {
 	s.othertnet = tnet
+}
+
+// SetEnableTCPRACK sets whether the client tunnel's netstack keeps gVisor's
+// RACK loss detection on. Like SetCredentialStore it must be called before
+// the netstack is configured.
+func (s *WireGuardService) SetEnableTCPRACK(enable bool) {
+	s.enableTCPRACK = enable
 }
 
 func (s *WireGuardService) Close() {
@@ -507,6 +555,11 @@ func (s *WireGuardService) LoadRemoteConfig() error {
 		"publicKey": s.key.PublicKey().String(),
 		"port":      s.Port,
 		"chainId":   chainId,
+		"localEndpoints": network.MergeLocalEndpoints(
+			network.GetLocalEndpoints(s.Port, s.interfaceName, s.localEndpointInterfaces),
+			s.extraLocalEndpoints,
+			s.Port,
+		),
 	}, 2*time.Second)
 
 	logger.Debug("Requesting WireGuard configuration from remote server")
@@ -543,6 +596,7 @@ func (s *WireGuardService) handleConfig(msg websocket.WSMessage) {
 	}
 
 	s.config = config
+	s.SetCerts(config.Certs)
 
 	if s.stopGetConfig != nil {
 		s.stopGetConfig()
@@ -560,6 +614,10 @@ func (s *WireGuardService) handleConfig(msg websocket.WSMessage) {
 		logger.Error("Failed to ensure WireGuard peers: %v", err)
 	}
 
+	if s.tnet != nil {
+		s.tnet.ReplaceClientIdentities(config.ClientIdentities)
+	}
+
 	if err := s.ensureTargets(config.Targets); err != nil {
 		logger.Error("Failed to ensure WireGuard targets: %v", err)
 	}
@@ -567,11 +625,142 @@ func (s *WireGuardService) handleConfig(msg websocket.WSMessage) {
 	logger.Info("Client connectivity setup. Ready to accept connections from clients!")
 }
 
+// SetCerts replaces the TLSCertID lookup table used by resolveTLS. The server
+// sends the complete set of referenced certs on every full sync, so this is a
+// wholesale replacement rather than an incremental merge.
+func (s *WireGuardService) SetCerts(certs []CertData) {
+	m := make(map[string]CertPair, len(certs))
+	for _, c := range certs {
+		m[c.ID] = CertPair{Cert: c.Cert, Key: c.Key}
+	}
+	s.certsMu.Lock()
+	s.certs = m
+	s.certsMu.Unlock()
+}
+
+// resolveTLS returns the PEM cert/key to use for target's incoming HTTPS
+// termination: target.TLSCertID looked up in the certs table if set, falling
+// back to the target's own inline TLSCert/TLSKey otherwise.
+func (s *WireGuardService) resolveTLS(target Target) (cert, key string) {
+	if target.TLSCertID == "" {
+		return target.TLSCert, target.TLSKey
+	}
+	s.certsMu.RLock()
+	pair, ok := s.certs[target.TLSCertID]
+	s.certsMu.RUnlock()
+	if !ok {
+		logger.Warn("No cert found for tlsCertId %s, falling back to inline cert on target", target.TLSCertID)
+		return target.TLSCert, target.TLSKey
+	}
+	return pair.Cert, pair.Key
+}
+
+// AddCerts upserts the given certs into the lookup table used by resolveTLS,
+// without discarding any certs already present. Used for incremental cert
+// pushes (e.g. after a renewal) outside of a full newt/sync or
+// newt/wg/receive-config, which replace the table wholesale via SetCerts.
+func (s *WireGuardService) AddCerts(certs []CertData) {
+	if len(certs) == 0 {
+		return
+	}
+	s.certsMu.Lock()
+	if s.certs == nil {
+		s.certs = make(map[string]CertPair, len(certs))
+	}
+	for _, c := range certs {
+		s.certs[c.ID] = CertPair{Cert: c.Cert, Key: c.Key}
+	}
+	s.certsMu.Unlock()
+}
+
+// RemoveCerts deletes the given cert IDs from the lookup table, e.g. once the
+// server knows no target references them anymore.
+func (s *WireGuardService) RemoveCerts(ids []string) {
+	if len(ids) == 0 {
+		return
+	}
+	s.certsMu.Lock()
+	for _, id := range ids {
+		delete(s.certs, id)
+	}
+	s.certsMu.Unlock()
+}
+
+// handleAddCerts processes a "newt/certs/add" message: an array of CertData
+// to upsert into the cert lookup table.
+func (s *WireGuardService) handleAddCerts(msg websocket.WSMessage) {
+	jsonData, err := json.Marshal(msg.Data)
+	if err != nil {
+		logger.Info("Error marshaling cert add data: %v", err)
+		return
+	}
+
+	var certs []CertData
+	if err := json.Unmarshal(jsonData, &certs); err != nil {
+		logger.Warn("Error unmarshaling cert add data: %v", err)
+		return
+	}
+
+	s.AddCerts(certs)
+	logger.Info("Added %d certs", len(certs))
+}
+
+// handleRemoveCerts processes a "newt/certs/remove" message: {ids: [...]}
+// naming the cert IDs to drop from the lookup table.
+func (s *WireGuardService) handleRemoveCerts(msg websocket.WSMessage) {
+	jsonData, err := json.Marshal(msg.Data)
+	if err != nil {
+		logger.Info("Error marshaling cert remove data: %v", err)
+		return
+	}
+
+	var data struct {
+		IDs []string `json:"ids"`
+	}
+	if err := json.Unmarshal(jsonData, &data); err != nil {
+		logger.Warn("Error unmarshaling cert remove data: %v", err)
+		return
+	}
+
+	s.RemoveCerts(data.IDs)
+	logger.Info("Removed %d certs", len(data.IDs))
+}
+
+// handleAddClientIdentities processes a "newt/wg/client-identities/add"
+// message: an array of ClientIdentity to upsert into the HTTP proxy's
+// identity table.
+func (s *WireGuardService) handleAddClientIdentities(msg websocket.WSMessage) {
+	jsonData, err := json.Marshal(msg.Data)
+	if err != nil {
+		logger.Info("Error marshaling client identities data: %v", err)
+		return
+	}
+
+	var identities []netstack2.ClientIdentity
+	if err := json.Unmarshal(jsonData, &identities); err != nil {
+		logger.Warn("Error unmarshaling client identities data: %v", err)
+		return
+	}
+
+	if s.tnet == nil {
+		// Native interface mode - proxy features not available, skip silently
+		logger.Debug("Skipping client identities - using native interface (no proxy support)")
+		return
+	}
+
+	s.tnet.AddClientIdentities(identities)
+	logger.Info("Added %d client identities", len(identities))
+}
+
 // Sync synchronizes the clients WireGuard peers and targets with the desired state
 // received as part of the main newt/sync message.
-func (s *WireGuardService) Sync(peers []Peer, targets []Target) {
+func (s *WireGuardService) Sync(peers []Peer, targets []Target, identities []netstack2.ClientIdentity) {
 	if err := s.syncPeers(peers); err != nil {
 		logger.Error("Failed to sync client peers: %v", err)
+	}
+
+	if s.tnet != nil {
+		s.tnet.ReplaceClientIdentities(identities)
 	}
 
 	if err := s.syncTargets(targets); err != nil {
@@ -679,6 +868,7 @@ func (s *WireGuardService) syncTargets(desiredTargets []Target) error {
 				continue
 			}
 
+			tlsCert, tlsKey := s.resolveTLS(target)
 			rules = append(rules, netstack2.SubnetRule{
 				SourcePrefix: sourcePrefix,
 				DestPrefix:   destPrefix,
@@ -688,8 +878,8 @@ func (s *WireGuardService) syncTargets(desiredTargets []Target) error {
 				ResourceId:   target.ResourceId,
 				Protocol:     target.Protocol,
 				HTTPTargets:  target.HTTPTargets,
-				TLSCert:      target.TLSCert,
-				TLSKey:       target.TLSKey,
+				TLSCert:      tlsCert,
+				TLSKey:       tlsKey,
 			})
 		}
 	}
@@ -703,16 +893,11 @@ func (s *WireGuardService) syncTargets(desiredTargets []Target) error {
 func (s *WireGuardService) ensureWireguardInterface(wgconfig WgConfig) error {
 	s.mu.Lock()
 
-	// split off the cidr from the IP address
-	parts := strings.Split(wgconfig.IpAddress, "/")
-	if len(parts) != 2 {
+	interfaceAddress, tunnelIP, err := normalizeInterfaceAddress(wgconfig.IpAddress)
+	if err != nil {
 		s.mu.Unlock()
-		return fmt.Errorf("invalid IP address format: %s", wgconfig.IpAddress)
+		return err
 	}
-	// Parse the IP address and CIDR mask
-	tunnelIP := netip.MustParseAddr(parts[0])
-
-	var err error
 
 	if s.useNativeInterface {
 		// Create native TUN device
@@ -788,7 +973,7 @@ func (s *WireGuardService) ensureWireguardInterface(wgconfig WgConfig) error {
 		}
 
 		// Configure the network interface with IP address
-		if err := network.ConfigureInterface(interfaceName, wgconfig.IpAddress, s.mtu); err != nil {
+		if err := network.ConfigureInterface(interfaceName, interfaceAddress, s.mtu); err != nil {
 			s.mu.Unlock()
 			return fmt.Errorf("failed to configure interface: %v", err)
 		}
@@ -814,6 +999,7 @@ func (s *WireGuardService) ensureWireguardInterface(wgconfig WgConfig) error {
 			EnableTCPProxy:  true,
 			EnableUDPProxy:  true,
 			EnableICMPProxy: true,
+			EnableTCPRACK:   s.enableTCPRACK,
 		},
 	)
 	if err != nil {
@@ -873,7 +1059,7 @@ func (s *WireGuardService) ensureWireguardInterface(wgconfig WgConfig) error {
 	// Start the SSH server on the clients' netstack (port 22).
 	// A nil credStore means SSH is disabled (--disable-ssh), so skip starting the server.
 	if s.credStore != nil {
-		if h, sshErr := startSSHOnNetstack(s.tnet, s.credStore); sshErr != nil {
+		if h, sshErr := startSSHOnNetstack(s.tnet, s.credStore, s.sshSessionLog); sshErr != nil {
 			logger.Warn("nativessh: not starting SSH server on clients netstack: %v", sshErr)
 		} else {
 			s.sshServer = h
@@ -975,6 +1161,7 @@ func (s *WireGuardService) ensureTargets(targets []Target) error {
 			if err != nil {
 				return fmt.Errorf("invalid CIDR %s: %v", sp, err)
 			}
+			tlsCert, tlsKey := s.resolveTLS(target)
 			s.tnet.AddProxySubnetRule(netstack2.SubnetRule{
 				SourcePrefix: sourcePrefix,
 				DestPrefix:   destPrefix,
@@ -984,8 +1171,8 @@ func (s *WireGuardService) ensureTargets(targets []Target) error {
 				ResourceId:   target.ResourceId,
 				Protocol:     target.Protocol,
 				HTTPTargets:  target.HTTPTargets,
-				TLSCert:      target.TLSCert,
-				TLSKey:       target.TLSKey,
+				TLSCert:      tlsCert,
+				TLSKey:       tlsKey,
 			})
 			logger.Info("Added target subnet from %s to %s rewrite to %s with port ranges: %v", sp, target.DestPrefix, target.RewriteTo, target.PortRange)
 		}
@@ -1379,6 +1566,7 @@ func (s *WireGuardService) handleAddTarget(msg websocket.WSMessage) {
 				logger.Info("Invalid CIDR %s: %v", sp, err)
 				continue
 			}
+			tlsCert, tlsKey := s.resolveTLS(target)
 			s.tnet.AddProxySubnetRule(netstack2.SubnetRule{
 				SourcePrefix: sourcePrefix,
 				DestPrefix:   destPrefix,
@@ -1388,8 +1576,8 @@ func (s *WireGuardService) handleAddTarget(msg websocket.WSMessage) {
 				ResourceId:   target.ResourceId,
 				Protocol:     target.Protocol,
 				HTTPTargets:  target.HTTPTargets,
-				TLSCert:      target.TLSCert,
-				TLSKey:       target.TLSKey,
+				TLSCert:      tlsCert,
+				TLSKey:       tlsKey,
 			})
 			logger.Info("Added target subnet from %s to %s rewrite to %s with port ranges: %v", sp, target.DestPrefix, target.RewriteTo, target.PortRange)
 		}
@@ -1508,6 +1696,7 @@ func (s *WireGuardService) handleUpdateTarget(msg websocket.WSMessage) {
 				logger.Info("Invalid CIDR %s: %v", sp, err)
 				continue
 			}
+			tlsCert, tlsKey := s.resolveTLS(target)
 			s.tnet.AddProxySubnetRule(netstack2.SubnetRule{
 				SourcePrefix: sourcePrefix,
 				DestPrefix:   destPrefix,
@@ -1517,8 +1706,8 @@ func (s *WireGuardService) handleUpdateTarget(msg websocket.WSMessage) {
 				ResourceId:   target.ResourceId,
 				Protocol:     target.Protocol,
 				HTTPTargets:  target.HTTPTargets,
-				TLSCert:      target.TLSCert,
-				TLSKey:       target.TLSKey,
+				TLSCert:      tlsCert,
+				TLSKey:       tlsKey,
 			})
 			logger.Info("Added target subnet from %s to %s rewrite to %s with port ranges: %v", sp, target.DestPrefix, target.RewriteTo, target.PortRange)
 		}
@@ -1575,9 +1764,10 @@ func (h *sshServerHandle) stop() {
 // startSSHOnNetstack creates a TCP listener on port 22 of the clients' netstack
 // and starts serving SSH connections on it in the background. The returned
 // handle can be used to stop the server by closing the listener.
-func startSSHOnNetstack(tnet *netstack2.Net, creds *nativessh.CredentialStore) (*sshServerHandle, error) {
+func startSSHOnNetstack(tnet *netstack2.Net, creds *nativessh.CredentialStore, sessionLog *nativessh.SessionLogger) (*sshServerHandle, error) {
 	srv := nativessh.NewServer(nativessh.ServerConfig{
 		Credentials: creds,
+		SessionLog:  sessionLog,
 	})
 	ln, err := tnet.ListenTCP(&net.TCPAddr{Port: 22})
 	if err != nil {

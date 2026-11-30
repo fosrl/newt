@@ -13,14 +13,15 @@ import (
 	wgclients "github.com/fosrl/newt/clients"
 	"github.com/fosrl/newt/docker"
 	"github.com/fosrl/newt/healthcheck"
+	"github.com/fosrl/newt/internal/telemetry"
 	"github.com/fosrl/newt/logger"
 	"github.com/fosrl/newt/nativessh"
+	"github.com/fosrl/newt/netstack2"
 	"github.com/fosrl/newt/proxy"
 	"github.com/fosrl/newt/util"
 	"github.com/fosrl/newt/websocket"
 	"golang.zx2c4.com/wireguard/device"
 	wtun "golang.zx2c4.com/wireguard/tun"
-	"golang.zx2c4.com/wireguard/tun/netstack"
 	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 )
 
@@ -35,7 +36,7 @@ type Newt struct {
 
 	// WireGuard tunnel state
 	tun  wtun.Device
-	tnet *netstack.Net
+	tnet *netstack2.Net
 	dev  *device.Device
 
 	// Proxy / networking
@@ -65,6 +66,9 @@ type Newt struct {
 	wgService    *wgclients.WireGuardService
 	ready        bool
 	sshCredStore *nativessh.CredentialStore
+	// sshSessionLog records native SSH and browser SSH sessions and the
+	// commands run in them. Nil when SSH is disabled.
+	sshSessionLog *nativessh.SessionLogger
 
 	// Auth daemon (Linux only)
 	authDaemonServer *authdaemon.Server
@@ -81,6 +85,14 @@ type Newt struct {
 // Callers should invoke Start after any additional setup (telemetry, etc.).
 func Init(ctx context.Context, cfg Config) (*Newt, error) {
 	n := &Newt{config: cfg}
+
+	// Metric-recording calls throughout the websocket/proxy/tunnel code are
+	// unconditional, not gated on cfg.MetricsEnabled, so the instruments
+	// must exist even when the caller never sets up telemetry exporters
+	// (e.g. an embedder that only calls Init/Start, like the Pangolin CLI).
+	if err := telemetry.EnsureInstruments(); err != nil {
+		return nil, fmt.Errorf("failed to initialize telemetry instruments: %w", err)
+	}
 
 	n.loggerLevel = util.ParseLogLevel(cfg.LogLevel)
 
@@ -151,6 +163,12 @@ func Init(ctx context.Context, cfg Config) (*Newt, error) {
 
 	if !cfg.DisableSSH {
 		n.sshCredStore = nativessh.NewCredentialStore()
+		// Ship compressed SSH session and command logs via websocket
+		n.sshSessionLog = nativessh.NewSessionLogger(func(data string) error {
+			return client.SendMessageNoLog("newt/ssh-session-log", map[string]interface{}{
+				"compressed": data,
+			})
+		})
 	}
 
 	return n, nil
@@ -246,6 +264,7 @@ func (n *Newt) Start(ctx context.Context) {
 	<-ctx.Done()
 
 	n.closeClients()
+	n.closeSSHSessionLog()
 
 	if n.dockerEventMonitor != nil {
 		n.dockerEventMonitor.Stop()
@@ -276,11 +295,21 @@ func (n *Newt) Start(ctx context.Context) {
 func (n *Newt) Close() {
 	n.closeWgTunnel()
 	n.closeClients()
+	n.closeSSHSessionLog()
 	if n.healthMonitor != nil {
 		n.healthMonitor.Stop()
 	}
 	if n.client != nil {
 		n.client.Close()
+	}
+}
+
+// closeSSHSessionLog ends any open SSH sessions and flushes their logs. It
+// must run before the websocket is closed so the final batch is delivered.
+func (n *Newt) closeSSHSessionLog() {
+	if n.sshSessionLog != nil {
+		n.sshSessionLog.Close()
+		n.sshSessionLog = nil
 	}
 }
 

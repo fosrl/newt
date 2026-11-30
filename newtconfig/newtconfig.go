@@ -1,4 +1,10 @@
-package main
+// Package newtconfig resolves Newt's runtime configuration (CLI flags, env
+// vars, and config file) into a newt.Config. It is the same logic used by
+// the newt binary's entrypoint, factored out so other programs (such as the
+// Pangolin CLI, which embeds Newt as a library) can load configuration the
+// exact same way, from an explicit argument list rather than the process's
+// global os.Args/flag.CommandLine.
+package newtconfig
 
 import (
 	"encoding/json"
@@ -12,6 +18,7 @@ import (
 	"time"
 
 	"github.com/fosrl/newt/logger"
+	"github.com/fosrl/newt/network"
 	newtpkg "github.com/fosrl/newt/newt"
 )
 
@@ -53,11 +60,13 @@ type fileSettings struct {
 	MTU           *int    `json:"mtu"`
 	Port          *int    `json:"port"`
 
-	UseNativeInterface      *bool   `json:"native"`
-	UseNativeMainInterface  *bool   `json:"nativeMain"`
-	NativeMainInterfaceName *string `json:"interfaceMain"`
-	NoCloud                 *bool   `json:"noCloud"`
-	PreferEndpoint          *string `json:"preferEndpoint"`
+	UseNativeInterface      *bool    `json:"native"`
+	UseNativeMainInterface  *bool    `json:"nativeMain"`
+	NativeMainInterfaceName *string  `json:"interfaceMain"`
+	NoCloud                 *bool    `json:"noCloud"`
+	PreferEndpoint          *string  `json:"preferEndpoint"`
+	LocalEndpointInterfaces []string `json:"localEndpointInterfaces"`
+	LocalEndpoints          []string `json:"localEndpoints"`
 
 	PingInterval        *string `json:"pingInterval"`
 	PingTimeout         *string `json:"pingTimeout"`
@@ -65,6 +74,7 @@ type fileSettings struct {
 
 	DisableClients            *bool   `json:"disableClients"`
 	DisableSSH                *bool   `json:"disableSsh"`
+	EnableTCPRACK             *bool   `json:"enableTcpRack"`
 	EnforceHealthcheckCert    *bool   `json:"enforceHcCert"`
 	HealthFile                *string `json:"healthFile"`
 	BlueprintFile             *string `json:"blueprintFile"`
@@ -92,10 +102,16 @@ type fileSettings struct {
 }
 
 // resolveConfigFilePath determines the settings/credentials file path using
-// the same precedence as every other setting: CLI > env > OS default.
-// It has to run before flag.Parse (which needs the file-resolved defaults),
-// so it scans os.Args directly instead of using the flag package.
-func resolveConfigFilePath(args []string) string {
+// the same precedence as every other setting: CLI > env > caller default >
+// OS default. It has to run before the flag set is parsed (which needs the
+// file-resolved defaults), so it scans args directly instead of using the
+// flag package.
+//
+// defaultConfigFile, when non-empty, overrides the standalone newt-client OS
+// default below - it lets a caller that embeds newtconfig as a library (such
+// as the Pangolin CLI) point new installs at its own config directory
+// instead of newt's, while --config-file/CONFIG_FILE still take precedence.
+func resolveConfigFilePath(args []string, defaultConfigFile string) string {
 	for i, a := range args {
 		if a == "--config-file" || a == "-config-file" {
 			if i+1 < len(args) {
@@ -112,6 +128,15 @@ func resolveConfigFilePath(args []string) string {
 
 	if v := os.Getenv("CONFIG_FILE"); v != "" {
 		return v
+	}
+
+	if defaultConfigFile != "" {
+		if dir := filepath.Dir(defaultConfigFile); dir != "" {
+			if err := os.MkdirAll(dir, 0755); err != nil {
+				fmt.Printf("Warning: Failed to create config directory: %v\n", err)
+			}
+		}
+		return defaultConfigFile
 	}
 
 	var configDir string
@@ -180,6 +205,46 @@ func applyEnvBool(dst *bool, envName, key string, sources map[string]string) {
 	}
 }
 
+// applyEnvStrAlias behaves like applyEnvStr, but checks a preferred env var
+// first and only falls back to an alias name when the preferred one is unset.
+func applyEnvStrAlias(dst *string, envName, aliasEnvName, key string, sources map[string]string) {
+	if v := os.Getenv(envName); v != "" {
+		*dst = v
+		sources[key] = string(sourceEnv)
+		return
+	}
+	if v := os.Getenv(aliasEnvName); v != "" {
+		*dst = v
+		sources[key] = string(sourceEnv)
+	}
+}
+
+// applyEnvBoolAlias behaves like applyEnvBool, but checks a preferred env var
+// first and only falls back to an alias name when the preferred one is unset.
+func applyEnvBoolAlias(dst *bool, envName, aliasEnvName, key string, sources map[string]string) {
+	if v := os.Getenv(envName); v != "" {
+		*dst = v == "true"
+		sources[key] = string(sourceEnv)
+		return
+	}
+	if v := os.Getenv(aliasEnvName); v != "" {
+		*dst = v == "true"
+		sources[key] = string(sourceEnv)
+	}
+}
+
+// splitCSV splits a comma-separated list, trimming whitespace and dropping
+// empty entries. Returns nil for an empty result.
+func splitCSV(s string) []string {
+	var out []string
+	for _, n := range strings.Split(s, ",") {
+		if t := strings.TrimSpace(n); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
 // validateTLSConfig validates that TLS config fields are consistent and that
 // referenced files exist.
 func validateTLSConfig(cfg newtpkg.Config) error {
@@ -234,14 +299,37 @@ func parseDurationEnvOrFlag(s string, defaultVal time.Duration, label string) ti
 	return d
 }
 
-// loadNewtConfig resolves configuration with priority cli > env > file >
-// default, then returns a populated newtpkg.Config. This function calls
-// flag.Parse internally and will exit the process if --version or
-// --show-config is passed.
-func loadNewtConfig() newtpkg.Config {
+// Options controls how Load resolves configuration.
+type Options struct {
+	// Args are the newt command-line arguments, i.e. os.Args[1:] when newt
+	// is run as its own binary, or whatever arguments were passed to a
+	// subcommand that embeds newt as a library.
+	Args []string
+	// Version and Platform populate the resulting Config's build info and
+	// are printed by --version.
+	Version      string
+	Agent        string
+	AgentVersion string
+	Platform     string
+	// DefaultConfigFile overrides the OS-default config file path used when
+	// neither --config-file nor CONFIG_FILE is set. Leave empty to use the
+	// standalone newt binary's own default (e.g.
+	// ~/.config/newt-client/config.json on Linux); callers embedding
+	// newtconfig as a library (such as the Pangolin CLI) should set this to
+	// a path under their own config directory instead.
+	DefaultConfigFile string
+}
+
+// Load resolves configuration with priority cli > env > file > default,
+// validates it (e.g. TLS flag consistency and referenced file existence),
+// and returns a populated newtpkg.Config. This function parses Args with a
+// dedicated flag.FlagSet (safe to call more than once per process) and will
+// exit the process if --version or --show-config is passed, matching the
+// newt binary's own CLI behavior exactly.
+func Load(opts Options) (newtpkg.Config, error) {
 	sources := make(map[string]string)
 
-	configPath := resolveConfigFilePath(os.Args[1:])
+	configPath := resolveConfigFilePath(opts.Args, opts.DefaultConfigFile)
 	fileCfg, err := loadFileSettings(configPath)
 	if err != nil {
 		logger.Fatal("Failed to load config file: %v", err)
@@ -249,13 +337,15 @@ func loadNewtConfig() newtpkg.Config {
 
 	// ---- defaults ----
 	cfg := newtpkg.Config{
-		Version:  newtVersion,
-		Platform: newtPlatform,
+		Version:      opts.Version,
+		Platform:     opts.Platform,
+		Agent:        opts.Agent,
+		AgentVersion: opts.AgentVersion,
 
 		DNS:                      "9.9.9.9",
 		LogLevel:                 "INFO",
-		InterfaceName:            "newt",
-		NativeMainInterfaceName:  "newt",
+		InterfaceName:            "pangolin",
+		NativeMainInterfaceName:  "pangolin",
 		AuthDaemonPrincipalsFile: "/var/run/auth-daemon/principals",
 		AuthDaemonCACertPath:     "/etc/ssh/ca.pem",
 		AdminAddr:                "127.0.0.1:2112",
@@ -294,6 +384,14 @@ func loadNewtConfig() newtpkg.Config {
 		applyStr(&cfg.NativeMainInterfaceName, fileCfg.NativeMainInterfaceName, "interface-main", sources, sourceFile)
 		applyBool(&cfg.NoCloud, fileCfg.NoCloud, "no-cloud", sources, sourceFile)
 		applyStr(&cfg.PreferEndpoint, fileCfg.PreferEndpoint, "prefer-endpoint", sources, sourceFile)
+		if len(fileCfg.LocalEndpointInterfaces) > 0 {
+			cfg.LocalEndpointInterfaces = fileCfg.LocalEndpointInterfaces
+			sources["local-endpoint-interfaces"] = string(sourceFile)
+		}
+		if len(fileCfg.LocalEndpoints) > 0 {
+			cfg.LocalEndpoints = fileCfg.LocalEndpoints
+			sources["local-endpoints"] = string(sourceFile)
+		}
 
 		applyStr(&pingIntervalStr, fileCfg.PingInterval, "ping-interval", sources, sourceFile)
 		applyStr(&pingTimeoutStr, fileCfg.PingTimeout, "ping-timeout", sources, sourceFile)
@@ -301,6 +399,7 @@ func loadNewtConfig() newtpkg.Config {
 
 		applyBool(&cfg.DisableClients, fileCfg.DisableClients, "disable-clients", sources, sourceFile)
 		applyBool(&cfg.DisableSSH, fileCfg.DisableSSH, "disable-ssh", sources, sourceFile)
+		applyBool(&cfg.EnableTCPRACK, fileCfg.EnableTCPRACK, "enable-tcp-rack", sources, sourceFile)
 		applyBool(&cfg.EnforceHealthcheckCert, fileCfg.EnforceHealthcheckCert, "enforce-hc-cert", sources, sourceFile)
 		applyStr(&cfg.HealthFile, fileCfg.HealthFile, "health-file", sources, sourceFile)
 		applyStr(&cfg.BlueprintFile, fileCfg.BlueprintFile, "blueprint-file", sources, sourceFile)
@@ -335,10 +434,14 @@ func loadNewtConfig() newtpkg.Config {
 
 	// ---- layer 2: environment variables ----
 	applyEnvStr(&cfg.Endpoint, "PANGOLIN_ENDPOINT", "endpoint", sources)
-	applyEnvStr(&cfg.ID, "NEWT_ID", "id", sources)
-	applyEnvStr(&cfg.Secret, "NEWT_SECRET", "secret", sources)
-	applyEnvStr(&cfg.ProvisioningKey, "NEWT_PROVISIONING_KEY", "provisioning-key", sources)
-	applyEnvStr(&cfg.NewtName, "NEWT_NAME", "name", sources)
+	// SITE_ID/SITE_SECRET are accepted as aliases for NEWT_ID/NEWT_SECRET
+	// (NEWT_ID/NEWT_SECRET win if both are set) so a site tunnel's
+	// credentials can be named consistently with other Pangolin CLI
+	// connection types (e.g. CLIENT_ID/CLIENT_SECRET for `up client`).
+	applyEnvStrAlias(&cfg.ID, "NEWT_ID", "SITE_ID", "id", sources)
+	applyEnvStrAlias(&cfg.Secret, "NEWT_SECRET", "SITE_SECRET", "secret", sources)
+	applyEnvStrAlias(&cfg.ProvisioningKey, "NEWT_PROVISIONING_KEY", "SITE_PROVISIONING_KEY", "provisioning-key", sources)
+	applyEnvStrAlias(&cfg.NewtName, "NEWT_NAME", "SITE_NAME", "name", sources)
 
 	applyEnvStr(&cfg.DNS, "DNS", "dns", sources)
 	applyEnvStr(&cfg.LogLevel, "LOG_LEVEL", "log-level", sources)
@@ -351,13 +454,22 @@ func loadNewtConfig() newtpkg.Config {
 	applyEnvBool(&cfg.UseNativeMainInterface, "USE_NATIVE_MAIN_INTERFACE", "native-main", sources)
 	applyEnvStr(&cfg.NativeMainInterfaceName, "INTERFACE_MAIN", "interface-main", sources)
 	applyEnvBool(&cfg.NoCloud, "NO_CLOUD", "no-cloud", sources)
+	if v := os.Getenv("LOCAL_ENDPOINT_INTERFACES"); v != "" {
+		cfg.LocalEndpointInterfaces = splitCSV(v)
+		sources["local-endpoint-interfaces"] = string(sourceEnv)
+	}
+	if v := os.Getenv("LOCAL_ENDPOINTS"); v != "" {
+		cfg.LocalEndpoints = splitCSV(v)
+		sources["local-endpoints"] = string(sourceEnv)
+	}
 
 	applyEnvStr(&pingIntervalStr, "PING_INTERVAL", "ping-interval", sources)
 	applyEnvStr(&pingTimeoutStr, "PING_TIMEOUT", "ping-timeout", sources)
-	applyEnvStr(&udpProxyIdleTimeoutStr, "NEWT_UDP_PROXY_IDLE_TIMEOUT", "udp-proxy-idle-timeout", sources)
+	applyEnvStrAlias(&udpProxyIdleTimeoutStr, "NEWT_UDP_PROXY_IDLE_TIMEOUT", "SITE_UDP_PROXY_IDLE_TIMEOUT", "udp-proxy-idle-timeout", sources)
 
 	applyEnvBool(&cfg.DisableClients, "DISABLE_CLIENTS", "disable-clients", sources)
 	applyEnvBool(&cfg.DisableSSH, "DISABLE_SSH", "disable-ssh", sources)
+	applyEnvBool(&cfg.EnableTCPRACK, "ENABLE_TCP_RACK", "enable-tcp-rack", sources)
 	applyEnvBool(&cfg.EnforceHealthcheckCert, "ENFORCE_HC_CERT", "enforce-hc-cert", sources)
 	applyEnvStr(&cfg.HealthFile, "HEALTH_FILE", "health-file", sources)
 	applyEnvStr(&cfg.BlueprintFile, "BLUEPRINT_FILE", "blueprint-file", sources)
@@ -391,7 +503,11 @@ func loadNewtConfig() newtpkg.Config {
 		sources["tls-client-cert"] = sources["tls-client-cert-file"]
 	}
 
-	if metricsEnabledEnv := os.Getenv("NEWT_METRICS_PROMETHEUS_ENABLED"); metricsEnabledEnv != "" {
+	metricsEnabledEnv := os.Getenv("NEWT_METRICS_PROMETHEUS_ENABLED")
+	if metricsEnabledEnv == "" {
+		metricsEnabledEnv = os.Getenv("SITE_METRICS_PROMETHEUS_ENABLED")
+	}
+	if metricsEnabledEnv != "" {
 		if v, err := strconv.ParseBool(metricsEnabledEnv); err == nil {
 			cfg.MetricsEnabled = v
 		} else {
@@ -399,11 +515,11 @@ func loadNewtConfig() newtpkg.Config {
 		}
 		sources["metrics"] = string(sourceEnv)
 	}
-	applyEnvBool(&cfg.OTLPEnabled, "NEWT_METRICS_OTLP_ENABLED", "otlp", sources)
-	applyEnvStr(&cfg.AdminAddr, "NEWT_ADMIN_ADDR", "metrics-admin-addr", sources)
-	applyEnvStr(&cfg.Region, "NEWT_REGION", "region", sources)
-	applyEnvBool(&cfg.MetricsAsyncBytes, "NEWT_METRICS_ASYNC_BYTES", "metrics-async-bytes", sources)
-	applyEnvBool(&cfg.PprofEnabled, "NEWT_PPROF_ENABLED", "pprof", sources)
+	applyEnvBoolAlias(&cfg.OTLPEnabled, "NEWT_METRICS_OTLP_ENABLED", "SITE_METRICS_OTLP_ENABLED", "otlp", sources)
+	applyEnvStrAlias(&cfg.AdminAddr, "NEWT_ADMIN_ADDR", "SITE_ADMIN_ADDR", "metrics-admin-addr", sources)
+	applyEnvStrAlias(&cfg.Region, "NEWT_REGION", "SITE_REGION", "region", sources)
+	applyEnvBoolAlias(&cfg.MetricsAsyncBytes, "NEWT_METRICS_ASYNC_BYTES", "SITE_METRICS_ASYNC_BYTES", "metrics-async-bytes", sources)
+	applyEnvBoolAlias(&cfg.PprofEnabled, "NEWT_PPROF_ENABLED", "SITE_PPROF_ENABLED", "pprof", sources)
 
 	// ---- layer 3: CLI flags (always registered; default = file/env-resolved value) ----
 	origEndpoint, origID, origSecret := cfg.Endpoint, cfg.ID, cfg.Secret
@@ -415,65 +531,74 @@ func loadNewtConfig() newtpkg.Config {
 	origUDPIdle, origProvisioningKey, origName := udpProxyIdleTimeoutStr, cfg.ProvisioningKey, cfg.NewtName
 	origTLSCert, origTLSKey, origDockerEnforce := cfg.TLSClientCert, cfg.TLSClientKey, dockerEnforceStr
 	origHealthFile, origBlueprintFile, origProvBlueprintFile := cfg.HealthFile, cfg.BlueprintFile, cfg.ProvisioningBlueprintFile
-	origNoCloud, origTLSPrivateKey := cfg.NoCloud, cfg.TLSPrivateKey
+	origNoCloud, origTLSPrivateKey, origEnableTCPRACK := cfg.NoCloud, cfg.TLSPrivateKey, cfg.EnableTCPRACK
+	localEndpointInterfacesStr := strings.Join(cfg.LocalEndpointInterfaces, ",")
+	origLocalEndpointInterfaces := localEndpointInterfacesStr
+	localEndpointsStr := strings.Join(cfg.LocalEndpoints, ",")
+	origLocalEndpoints := localEndpointsStr
 	origMetrics, origOTLP, origAdminAddr := cfg.MetricsEnabled, cfg.OTLPEnabled, cfg.AdminAddr
 	origMetricsAsync, origPprof, origRegion := cfg.MetricsAsyncBytes, cfg.PprofEnabled, cfg.Region
 	origADKey, origADPrincipals, origADCACert := cfg.AuthDaemonKey, cfg.AuthDaemonPrincipalsFile, cfg.AuthDaemonCACertPath
 	origADRandomPass := cfg.AuthDaemonGenerateRandomPassword
 
-	flag.StringVar(&cfg.Endpoint, "endpoint", cfg.Endpoint, "Endpoint of your pangolin server")
-	flag.StringVar(&cfg.ID, "id", cfg.ID, "Newt ID")
-	flag.StringVar(&cfg.Secret, "secret", cfg.Secret, "Newt secret")
-	flag.StringVar(&mtuStr, "mtu", mtuStr, "MTU to use")
-	flag.StringVar(&cfg.DNS, "dns", cfg.DNS, "DNS server to use")
-	flag.StringVar(&cfg.LogLevel, "log-level", cfg.LogLevel, "Log level (DEBUG, INFO, WARN, ERROR, FATAL)")
-	flag.StringVar(&cfg.UpdownScript, "updown", cfg.UpdownScript, "Path to updown script to be called when targets are added or removed")
-	flag.StringVar(&cfg.InterfaceName, "interface", cfg.InterfaceName, "Name of the WireGuard interface")
-	flag.StringVar(&portStr, "port", portStr, "Port for client WireGuard interface")
-	flag.BoolVar(&cfg.UseNativeInterface, "native", cfg.UseNativeInterface, "Use native WireGuard interface for client tunnels")
-	flag.BoolVar(&cfg.UseNativeMainInterface, "native-main", cfg.UseNativeMainInterface, "Use native WireGuard interface for the main tunnel (instead of netstack)")
+	fs := flag.NewFlagSet("newt", flag.ExitOnError)
+
+	fs.StringVar(&cfg.Endpoint, "endpoint", cfg.Endpoint, "Endpoint of your pangolin server")
+	fs.StringVar(&cfg.ID, "id", cfg.ID, "Newt ID")
+	fs.StringVar(&cfg.Secret, "secret", cfg.Secret, "Newt secret")
+	fs.StringVar(&mtuStr, "mtu", mtuStr, "MTU to use")
+	fs.StringVar(&cfg.DNS, "dns", cfg.DNS, "DNS server to use")
+	fs.StringVar(&cfg.LogLevel, "log-level", cfg.LogLevel, "Log level (DEBUG, INFO, WARN, ERROR, FATAL)")
+	fs.StringVar(&cfg.UpdownScript, "updown", cfg.UpdownScript, "Path to updown script to be called when targets are added or removed")
+	fs.StringVar(&cfg.InterfaceName, "interface", cfg.InterfaceName, "Name of the WireGuard interface")
+	fs.StringVar(&portStr, "port", portStr, "Port for client WireGuard interface")
+	fs.BoolVar(&cfg.UseNativeInterface, "native", cfg.UseNativeInterface, "Use native WireGuard interface for client tunnels")
+	fs.BoolVar(&cfg.UseNativeMainInterface, "native-main", cfg.UseNativeMainInterface, "Use native WireGuard interface for the main tunnel (instead of netstack)")
 	// making this the same as above should prevent them from running together
-	flag.StringVar(&cfg.NativeMainInterfaceName, "interface-main", cfg.NativeMainInterfaceName, "Name of the native main tunnel WireGuard interface (used with --native-main)")
-	flag.BoolVar(&cfg.DisableClients, "disable-clients", cfg.DisableClients, "Disable clients on the WireGuard interface")
-	flag.BoolVar(&cfg.DisableSSH, "disable-ssh", cfg.DisableSSH, "Disable SSH auth daemon and native SSH mode (remote auth daemon still works)")
-	flag.BoolVar(&cfg.EnforceHealthcheckCert, "enforce-hc-cert", cfg.EnforceHealthcheckCert, "Enforce certificate validation for health checks (default: false, accepts any cert)")
-	flag.StringVar(&cfg.DockerSocket, "docker-socket", cfg.DockerSocket, "Path or address to Docker socket (typically unix:///var/run/docker.sock)")
-	flag.StringVar(&pingIntervalStr, "ping-interval", pingIntervalStr, "Interval for pinging the server (default 15s)")
-	flag.StringVar(&pingTimeoutStr, "ping-timeout", pingTimeoutStr, "Timeout for each ping (default 7s)")
-	flag.StringVar(&udpProxyIdleTimeoutStr, "udp-proxy-idle-timeout", udpProxyIdleTimeoutStr, "Idle timeout for UDP proxied client flows before cleanup")
-	flag.StringVar(&cfg.PreferEndpoint, "prefer-endpoint", cfg.PreferEndpoint, "Prefer this endpoint for the connection (if set, will override the endpoint from the server)")
-	flag.StringVar(&cfg.ProvisioningKey, "provisioning-key", cfg.ProvisioningKey, "One-time provisioning key used to obtain a newt ID and secret from the server")
-	flag.StringVar(&cfg.NewtName, "name", cfg.NewtName, "Name for the site created during provisioning (supports {{env.VAR}} interpolation)")
-	flag.StringVar(&cfg.ConfigFile, "config-file", configPath, "Path to config file (overrides CONFIG_FILE env var and default location)")
-	flag.StringVar(&cfg.TLSClientCert, "tls-client-cert-file", cfg.TLSClientCert, "Path to client certificate file (PEM/DER format)")
-	flag.StringVar(&cfg.TLSClientKey, "tls-client-key", cfg.TLSClientKey, "Path to client private key file (PEM/DER format)")
+	fs.StringVar(&cfg.NativeMainInterfaceName, "interface-main", cfg.NativeMainInterfaceName, "Name of the native main tunnel WireGuard interface (used with --native-main)")
+	fs.BoolVar(&cfg.DisableClients, "disable-clients", cfg.DisableClients, "Disable clients on the WireGuard interface")
+	fs.BoolVar(&cfg.DisableSSH, "disable-ssh", cfg.DisableSSH, "Disable SSH auth daemon and native SSH mode (remote auth daemon still works)")
+	fs.BoolVar(&cfg.EnableTCPRACK, "enable-tcp-rack", cfg.EnableTCPRACK, "Turn gVisor's TCP RACK loss detection back on in the netstack tunnels (default: false)")
+	fs.BoolVar(&cfg.EnforceHealthcheckCert, "enforce-hc-cert", cfg.EnforceHealthcheckCert, "Enforce certificate validation for health checks (default: false, accepts any cert)")
+	fs.StringVar(&cfg.DockerSocket, "docker-socket", cfg.DockerSocket, "Path or address to Docker socket (typically unix:///var/run/docker.sock)")
+	fs.StringVar(&pingIntervalStr, "ping-interval", pingIntervalStr, "Interval for pinging the server (default 15s)")
+	fs.StringVar(&pingTimeoutStr, "ping-timeout", pingTimeoutStr, "Timeout for each ping (default 7s)")
+	fs.StringVar(&udpProxyIdleTimeoutStr, "udp-proxy-idle-timeout", udpProxyIdleTimeoutStr, "Idle timeout for UDP proxied client flows before cleanup")
+	fs.StringVar(&cfg.PreferEndpoint, "prefer-endpoint", cfg.PreferEndpoint, "Prefer this endpoint for the connection (if set, will override the endpoint from the server)")
+	fs.StringVar(&localEndpointInterfacesStr, "local-endpoint-interfaces", localEndpointInterfacesStr, "Comma-separated list of network interface names to restrict reported local endpoints to (default: report all interfaces)")
+	fs.StringVar(&localEndpointsStr, "local-endpoints", localEndpointsStr, "Comma-separated list of extra IP addresses (or IP:port) where this site can be reached, reported alongside the auto-detected local endpoints (a bare IP uses the WireGuard port)")
+	fs.StringVar(&cfg.ProvisioningKey, "provisioning-key", cfg.ProvisioningKey, "One-time provisioning key used to obtain a newt ID and secret from the server")
+	fs.StringVar(&cfg.NewtName, "name", cfg.NewtName, "Name for the site created during provisioning (supports {{env.VAR}} interpolation)")
+	fs.StringVar(&cfg.ConfigFile, "config-file", configPath, "Path to config file (overrides CONFIG_FILE env var and default location)")
+	fs.StringVar(&cfg.TLSClientCert, "tls-client-cert-file", cfg.TLSClientCert, "Path to client certificate file (PEM/DER format)")
+	fs.StringVar(&cfg.TLSClientKey, "tls-client-key", cfg.TLSClientKey, "Path to client private key file (PEM/DER format)")
 	// Backward-compat dummy flag (auth daemon is always enabled now)
-	flag.Bool("auth-daemon", false, "Enable auth daemon mode (deprecated, always enabled)")
+	fs.Bool("auth-daemon", false, "Enable auth daemon mode (deprecated, always enabled)")
 
 	var tlsClientCAsFlag stringSlice
-	flag.Var(&tlsClientCAsFlag, "tls-client-ca", "Path to CA certificate file for validating remote certificates (can be specified multiple times)")
+	fs.Var(&tlsClientCAsFlag, "tls-client-ca", "Path to CA certificate file for validating remote certificates (can be specified multiple times)")
 
-	flag.StringVar(&cfg.TLSPrivateKey, "tls-client-cert", cfg.TLSPrivateKey, "Path to client certificate (PKCS12 format) - DEPRECATED: use --tls-client-cert-file and --tls-client-key instead")
-	flag.StringVar(&dockerEnforceStr, "docker-enforce-network-validation", dockerEnforceStr, "Enforce validation of container on newt network (true or false)")
-	flag.StringVar(&cfg.HealthFile, "health-file", cfg.HealthFile, "Path to health file (if unset, health file won't be written)")
-	flag.StringVar(&cfg.BlueprintFile, "blueprint-file", cfg.BlueprintFile, "Path to blueprint file (if unset, no blueprint will be applied)")
-	flag.StringVar(&cfg.ProvisioningBlueprintFile, "provisioning-blueprint-file", cfg.ProvisioningBlueprintFile, "Path to blueprint file applied once after a provisioning credential exchange (if unset, no provisioning blueprint will be applied)")
-	flag.BoolVar(&cfg.NoCloud, "no-cloud", cfg.NoCloud, "Disable cloud failover")
-	flag.BoolVar(&cfg.MetricsEnabled, "metrics", cfg.MetricsEnabled, "Enable Prometheus metrics exporter")
-	flag.BoolVar(&cfg.OTLPEnabled, "otlp", cfg.OTLPEnabled, "Enable OTLP exporters (metrics/traces) to OTEL_EXPORTER_OTLP_ENDPOINT")
-	flag.StringVar(&cfg.AdminAddr, "metrics-admin-addr", cfg.AdminAddr, "Admin/metrics bind address")
-	flag.BoolVar(&cfg.MetricsAsyncBytes, "metrics-async-bytes", cfg.MetricsAsyncBytes, "Enable async bytes counting (background flush; lower hot path overhead)")
-	flag.BoolVar(&cfg.PprofEnabled, "pprof", cfg.PprofEnabled, "Enable pprof debug endpoints on admin server")
-	flag.StringVar(&cfg.Region, "region", cfg.Region, "Optional region resource attribute (also NEWT_REGION)")
-	flag.StringVar(&cfg.AuthDaemonKey, "ad-pre-shared-key", cfg.AuthDaemonKey, "Pre-shared key for auth daemon authentication")
-	flag.StringVar(&cfg.AuthDaemonPrincipalsFile, "ad-principals-file", cfg.AuthDaemonPrincipalsFile, "Path to the principals file for auth daemon")
-	flag.StringVar(&cfg.AuthDaemonCACertPath, "ad-ca-cert-path", cfg.AuthDaemonCACertPath, "Path to the CA certificate file for auth daemon")
-	flag.BoolVar(&cfg.AuthDaemonGenerateRandomPassword, "ad-generate-random-password", cfg.AuthDaemonGenerateRandomPassword, "Generate a random password for authenticated users")
+	fs.StringVar(&cfg.TLSPrivateKey, "tls-client-cert", cfg.TLSPrivateKey, "Path to client certificate (PKCS12 format) - DEPRECATED: use --tls-client-cert-file and --tls-client-key instead")
+	fs.StringVar(&dockerEnforceStr, "docker-enforce-network-validation", dockerEnforceStr, "Enforce validation of container on newt network (true or false)")
+	fs.StringVar(&cfg.HealthFile, "health-file", cfg.HealthFile, "Path to health file (if unset, health file won't be written)")
+	fs.StringVar(&cfg.BlueprintFile, "blueprint-file", cfg.BlueprintFile, "Path to blueprint file (if unset, no blueprint will be applied)")
+	fs.StringVar(&cfg.ProvisioningBlueprintFile, "provisioning-blueprint-file", cfg.ProvisioningBlueprintFile, "Path to blueprint file applied once after a provisioning credential exchange (if unset, no provisioning blueprint will be applied)")
+	fs.BoolVar(&cfg.NoCloud, "no-cloud", cfg.NoCloud, "Disable cloud failover")
+	fs.BoolVar(&cfg.MetricsEnabled, "metrics", cfg.MetricsEnabled, "Enable Prometheus metrics exporter")
+	fs.BoolVar(&cfg.OTLPEnabled, "otlp", cfg.OTLPEnabled, "Enable OTLP exporters (metrics/traces) to OTEL_EXPORTER_OTLP_ENDPOINT")
+	fs.StringVar(&cfg.AdminAddr, "metrics-admin-addr", cfg.AdminAddr, "Admin/metrics bind address")
+	fs.BoolVar(&cfg.MetricsAsyncBytes, "metrics-async-bytes", cfg.MetricsAsyncBytes, "Enable async bytes counting (background flush; lower hot path overhead)")
+	fs.BoolVar(&cfg.PprofEnabled, "pprof", cfg.PprofEnabled, "Enable pprof debug endpoints on admin server")
+	fs.StringVar(&cfg.Region, "region", cfg.Region, "Optional region resource attribute (also NEWT_REGION)")
+	fs.StringVar(&cfg.AuthDaemonKey, "ad-pre-shared-key", cfg.AuthDaemonKey, "Pre-shared key for auth daemon authentication")
+	fs.StringVar(&cfg.AuthDaemonPrincipalsFile, "ad-principals-file", cfg.AuthDaemonPrincipalsFile, "Path to the principals file for auth daemon")
+	fs.StringVar(&cfg.AuthDaemonCACertPath, "ad-ca-cert-path", cfg.AuthDaemonCACertPath, "Path to the CA certificate file for auth daemon")
+	fs.BoolVar(&cfg.AuthDaemonGenerateRandomPassword, "ad-generate-random-password", cfg.AuthDaemonGenerateRandomPassword, "Generate a random password for authenticated users")
 
-	version := flag.Bool("version", false, "Print the version")
-	showConfig := flag.Bool("show-config", false, "Show configuration values and their sources, then exit")
+	version := fs.Bool("version", false, "Print the version")
+	showConfig := fs.Bool("show-config", false, "Show configuration values and their sources, then exit")
 
-	flag.Parse()
+	fs.Parse(opts.Args)
 
 	// ---- post-parse processing ----
 
@@ -502,6 +627,7 @@ func loadNewtConfig() newtpkg.Config {
 	markCLI("interface-main", cfg.NativeMainInterfaceName != origInterfaceMain)
 	markCLI("disable-clients", cfg.DisableClients != origDisableClients)
 	markCLI("disable-ssh", cfg.DisableSSH != origDisableSSH)
+	markCLI("enable-tcp-rack", cfg.EnableTCPRACK != origEnableTCPRACK)
 	markCLI("enforce-hc-cert", cfg.EnforceHealthcheckCert != origEnforceHC)
 	markCLI("docker-socket", cfg.DockerSocket != origDockerSocket)
 	markCLI("ping-interval", pingIntervalStr != origPingInterval)
@@ -517,6 +643,8 @@ func loadNewtConfig() newtpkg.Config {
 	markCLI("blueprint-file", cfg.BlueprintFile != origBlueprintFile)
 	markCLI("provisioning-blueprint-file", cfg.ProvisioningBlueprintFile != origProvBlueprintFile)
 	markCLI("no-cloud", cfg.NoCloud != origNoCloud)
+	markCLI("local-endpoint-interfaces", localEndpointInterfacesStr != origLocalEndpointInterfaces)
+	markCLI("local-endpoints", localEndpointsStr != origLocalEndpoints)
 	markCLI("metrics", cfg.MetricsEnabled != origMetrics)
 	markCLI("otlp", cfg.OTLPEnabled != origOTLP)
 	markCLI("metrics-admin-addr", cfg.AdminAddr != origAdminAddr)
@@ -533,16 +661,14 @@ func loadNewtConfig() newtpkg.Config {
 
 	// Version check (exits process)
 	if *version {
-		fmt.Println("Newt version " + newtVersion)
+		fmt.Println("Newt version " + opts.Version)
 		os.Exit(0)
 	}
 
 	if *showConfig {
-		printShowConfig(cfg, sources, configPath, mtuStr, portStr, pingIntervalStr, pingTimeoutStr, udpProxyIdleTimeoutStr, dockerEnforceStr)
+		printShowConfig(cfg, sources, configPath, mtuStr, portStr, pingIntervalStr, pingTimeoutStr, udpProxyIdleTimeoutStr, dockerEnforceStr, localEndpointInterfacesStr, localEndpointsStr)
 		os.Exit(0)
 	}
-
-	logger.Info("Newt version %s", newtVersion)
 
 	// Parse port
 	if portStr != "" {
@@ -551,6 +677,19 @@ func loadNewtConfig() newtpkg.Config {
 			logger.Warn("Failed to parse PORT, choosing a random port")
 		} else {
 			cfg.Port = uint16(portInt)
+		}
+	}
+
+	// Parse local endpoint interface allowlist (after flag parsing so CLI takes effect)
+	cfg.LocalEndpointInterfaces = splitCSV(localEndpointInterfacesStr)
+
+	// Parse and validate extra local endpoints. The port isn't known yet
+	// (it may be chosen at random later), so bare IPs are kept as-is and
+	// resolved against the WireGuard port when they're reported.
+	cfg.LocalEndpoints = splitCSV(localEndpointsStr)
+	for _, ep := range cfg.LocalEndpoints {
+		if _, err := network.ParseLocalEndpoint(ep, 0); err != nil {
+			return newtpkg.Config{}, fmt.Errorf("invalid local-endpoints entry: %w", err)
 		}
 	}
 
@@ -572,16 +711,20 @@ func loadNewtConfig() newtpkg.Config {
 		cfg.DockerEnforceNetworkValidation = false
 	}
 
-	// Parse durations (after flag.Parse so CLI flags take effect)
+	// Parse durations (after flag parsing so CLI flags take effect)
 	cfg.PingInterval = parseDurationEnvOrFlag(pingIntervalStr, 15*time.Second, "PING_INTERVAL")
 	cfg.PingTimeout = parseDurationEnvOrFlag(pingTimeoutStr, 7*time.Second, "PING_TIMEOUT")
 	cfg.UDPProxyIdleTimeout = parseDurationEnvOrFlag(udpProxyIdleTimeoutStr, 90*time.Second, "NEWT_UDP_PROXY_IDLE_TIMEOUT")
 
-	return cfg
+	if err := validateTLSConfig(cfg); err != nil {
+		return newtpkg.Config{}, err
+	}
+
+	return cfg, nil
 }
 
 // printShowConfig prints the resolved configuration and the source of each value
-func printShowConfig(cfg newtpkg.Config, sources map[string]string, configPath, mtuStr, portStr, pingIntervalStr, pingTimeoutStr, udpProxyIdleTimeoutStr, dockerEnforceStr string) {
+func printShowConfig(cfg newtpkg.Config, sources map[string]string, configPath, mtuStr, portStr, pingIntervalStr, pingTimeoutStr, udpProxyIdleTimeoutStr, dockerEnforceStr, localEndpointInterfacesStr, localEndpointsStr string) {
 	getSource := func(key string) string {
 		if s, ok := sources[key]; ok && s != "" {
 			return s
@@ -629,6 +772,8 @@ func printShowConfig(cfg newtpkg.Config, sources map[string]string, configPath, 
 	fmt.Printf("  native-main      = %v [%s]\n", cfg.UseNativeMainInterface, getSource("native-main"))
 	fmt.Printf("  interface-main   = %s [%s]\n", cfg.NativeMainInterfaceName, getSource("interface-main"))
 	fmt.Printf("  no-cloud         = %v [%s]\n", cfg.NoCloud, getSource("no-cloud"))
+	fmt.Printf("  local-endpoint-interfaces = %s [%s]\n", mask("local-endpoint-interfaces", localEndpointInterfacesStr), getSource("local-endpoint-interfaces"))
+	fmt.Printf("  local-endpoints  = %s [%s]\n", mask("local-endpoints", localEndpointsStr), getSource("local-endpoints"))
 
 	fmt.Println("\nLogging:")
 	fmt.Printf("  log-level        = %s [%s]\n", cfg.LogLevel, getSource("log-level"))
@@ -641,6 +786,7 @@ func printShowConfig(cfg newtpkg.Config, sources map[string]string, configPath, 
 	fmt.Println("\nFeatures:")
 	fmt.Printf("  disable-clients             = %v [%s]\n", cfg.DisableClients, getSource("disable-clients"))
 	fmt.Printf("  disable-ssh                 = %v [%s]\n", cfg.DisableSSH, getSource("disable-ssh"))
+	fmt.Printf("  enable-tcp-rack             = %v [%s]\n", cfg.EnableTCPRACK, getSource("enable-tcp-rack"))
 	fmt.Printf("  enforce-hc-cert             = %v [%s]\n", cfg.EnforceHealthcheckCert, getSource("enforce-hc-cert"))
 	fmt.Printf("  health-file                 = %s [%s]\n", mask("health-file", cfg.HealthFile), getSource("health-file"))
 	fmt.Printf("  blueprint-file              = %s [%s]\n", mask("blueprint-file", cfg.BlueprintFile), getSource("blueprint-file"))

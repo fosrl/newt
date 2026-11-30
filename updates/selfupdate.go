@@ -37,6 +37,15 @@ type SelfUpdateConfig struct {
 	Platform string
 	// TLSConfig is an optional TLS configuration for the HTTP client (may be nil).
 	TLSConfig *tls.Config
+
+	// cli or newt depending on where we are
+	Agent string
+
+	// Restart is an optional hook used to start the updated binary once it
+	// has been installed.  When nil the process re-executes itself.  On
+	// Windows services this should restart through the Service Control
+	// Manager rather than spawning a child process.
+	Restart func() error
 }
 
 // versionResponse mirrors the JSON returned by POST /api/v1/auth/newt/version
@@ -52,8 +61,8 @@ type versionResponse struct {
 }
 
 // ErrAutoUpdateUnsupportedInOfficialContainer indicates auto-update is not
-// available when running inside official Fossorial container images.
-var ErrAutoUpdateUnsupportedInOfficialContainer = errors.New("auto-update unsupported in official Fossorial container images")
+// available when running inside container images.
+var ErrAutoUpdateUnsupportedInOfficialContainer = errors.New("auto-update unsupported in container images")
 
 // isOfficialContainer returns true when the process is running inside an
 // official Fossorial-built container image.  The image sets
@@ -112,7 +121,7 @@ func verifySHA256(path, expected string) error {
 //
 // It returns an error when the check or update fails.  On a successful update
 // the function does not return – the process is replaced by the new binary via
-// syscall.Exec.
+// syscall.Exec – unless a Restart hook is configured.
 func CheckAndSelfUpdate(cfg SelfUpdateConfig) error {
 	logger.Debug("checkAndSelfUpdate: starting update check (currentVersion=%s)", cfg.CurrentVersion)
 
@@ -146,6 +155,9 @@ func CheckAndSelfUpdate(cfg SelfUpdateConfig) error {
 	}
 	logger.Debug("checkAndSelfUpdate: current executable path: %s", exePath)
 
+	// Clean up the binary parked by a previous update, if any.
+	removeStaleBinary(exePath)
+
 	// --- Step 1: Ask the server for the latest version ---
 	plat := cfg.Platform
 	if plat == "" {
@@ -156,6 +168,7 @@ func CheckAndSelfUpdate(cfg SelfUpdateConfig) error {
 		"newtId":   cfg.NewtID,
 		"secret":   cfg.Secret,
 		"platform": plat,
+		"agent":    cfg.Agent,
 	})
 	if err != nil {
 		return fmt.Errorf("failed to marshal version request: %w", err)
@@ -211,7 +224,7 @@ func CheckAndSelfUpdate(cfg SelfUpdateConfig) error {
 		return nil
 	}
 
-	logger.Debug("checkAndSelfUpdate: update available %s → %s", cfg.CurrentVersion, verResp.Data.LatestVersion)
+	logger.Debug("checkAndSelfUpdate: newt package update available %s → %s", cfg.CurrentVersion, verResp.Data.LatestVersion)
 
 	// --- Pre-download: verify we can write to the binary's directory ---
 	// Do this before downloading so a permission failure doesn't waste bandwidth.
@@ -225,7 +238,7 @@ func CheckAndSelfUpdate(cfg SelfUpdateConfig) error {
 	_ = os.Remove(writeTestFile.Name())
 
 	// --- Step 2: Download the new binary ---
-	logger.Debug("checkAndSelfUpdate: beginning download of new binary")
+	logger.Debug("checkAndSelfUpdate: beginning download of new binary from %s", verResp.Data.DownloadUrl)
 	dlCtx, dlCancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer dlCancel()
 
@@ -247,6 +260,9 @@ func CheckAndSelfUpdate(cfg SelfUpdateConfig) error {
 	// Write to a temp file in the same directory as the current binary so that
 	// an atomic rename works even across filesystem boundaries.
 	tmpFile, err := os.CreateTemp(exeDir, ".newt-update-*")
+	if err != nil {
+		return fmt.Errorf("failed to create temp file in %s: %w", exeDir, err)
+	}
 	tmpPath := tmpFile.Name()
 
 	// Ensure the temp file is cleaned up on any error path.
@@ -279,11 +295,11 @@ func CheckAndSelfUpdate(cfg SelfUpdateConfig) error {
 	}
 
 	// --- Step 3: Replace the running binary ---
-	// On Unix an atomic rename works even while the file is running.
 	logger.Debug("checkAndSelfUpdate: replacing binary at %s", exePath)
-	if err := os.Rename(tmpPath, exePath); err != nil {
-		return fmt.Errorf("failed to replace binary (you may need to run as root): %w", err)
+	if err := replaceBinary(tmpPath, exePath); err != nil {
+		return fmt.Errorf("failed to replace binary: %w", err)
 	}
+	logger.Info("Updated binary at %s from %s to %s", exePath, cfg.CurrentVersion, verResp.Data.LatestVersion)
 
 	systemSubstrate := os.Getenv("NEWT_SYSTEM_SUBSTRATE")
 	logger.Debug("checkAndSelfUpdate: system substrate: %s", systemSubstrate)
@@ -295,6 +311,10 @@ func CheckAndSelfUpdate(cfg SelfUpdateConfig) error {
 	}
 
 	// --- Step 4: Re-exec ---
+	if cfg.Restart != nil {
+		logger.Debug("checkAndSelfUpdate: restarting via configured restart hook")
+		return cfg.Restart()
+	}
 	logger.Debug("checkAndSelfUpdate: re-executing new binary")
 	return reexec(exePath)
 }

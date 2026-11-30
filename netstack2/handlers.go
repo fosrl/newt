@@ -414,12 +414,12 @@ func pipeUDP(origin, remote net.PacketConn, serverAddr, clientAddr net.Addr, tim
 func unidirectionalPacketStream(dst, src net.PacketConn, to net.Addr, dir string, wg *sync.WaitGroup, timeout time.Duration) {
 	defer wg.Done()
 
-	logger.Info("UDP %s: Starting packet stream (to=%v)", dir, to)
+	logger.Debug("UDP %s: Starting packet stream (to=%v)", dir, to)
 	err := copyPacketData(dst, src, to, timeout)
 	if err != nil {
-		logger.Info("UDP %s: Stream ended with error: %v", dir, err)
+		logger.Debug("UDP %s: Stream ended with error: %v", dir, err)
 	} else {
-		logger.Info("UDP %s: Stream ended (timeout)", dir)
+		logger.Debug("UDP %s: Stream ended (timeout)", dir)
 	}
 }
 
@@ -438,7 +438,7 @@ func copyPacketData(dst, src net.PacketConn, to net.Addr, timeout time.Duration)
 			return err
 		}
 
-		logger.Info("UDP copyPacketData: Read %d bytes from %v", n, srcAddr)
+		logger.Debug("UDP copyPacketData: Read %d bytes from %v", n, srcAddr)
 
 		// Determine write destination
 		writeAddr := to
@@ -452,7 +452,7 @@ func copyPacketData(dst, src net.PacketConn, to net.Addr, timeout time.Duration)
 			logger.Info("UDP copyPacketData: Write error to %v: %v", writeAddr, err)
 			return err
 		}
-		logger.Info("UDP copyPacketData: Wrote %d bytes to %v", written, writeAddr)
+		logger.Debug("UDP copyPacketData: Wrote %d bytes to %v", written, writeAddr)
 
 		dst.SetReadDeadline(time.Now().Add(timeout))
 	}
@@ -496,42 +496,31 @@ func (h *ICMPHandler) handleICMPPacket(id stack.TransportEndpointID, pkt *stack.
 	logger.Info("ICMP Handler: Echo Request from %s to %s (ident=%d, seq=%d)",
 		srcIP, dstIP, icmpHdr.Ident(), icmpHdr.Sequence())
 
-	// Convert to netip.Addr for subnet matching
-	srcAddr, err := netip.ParseAddr(srcIP)
-	if err != nil {
-		logger.Debug("ICMP Handler: Failed to parse source IP %s: %v", srcIP, err)
-		return false
-	}
-	dstAddr, err := netip.ParseAddr(dstIP)
-	if err != nil {
-		logger.Debug("ICMP Handler: Failed to parse dest IP %s: %v", dstIP, err)
-		return false
-	}
-
-	// Check subnet rules (use port 0 for ICMP since it doesn't have ports)
 	if h.proxyHandler == nil {
 		logger.Debug("ICMP Handler: No proxy handler configured")
 		return false
 	}
 
-	matchedRule := h.proxyHandler.subnetLookup.Match(srcAddr, dstAddr, 0, header.ICMPv4ProtocolNumber)
-	if matchedRule == nil {
-		logger.Debug("ICMP Handler: No matching subnet rule for %s -> %s", srcIP, dstIP)
-		return false
-	}
-
-	logger.Info("ICMP Handler: Matched subnet rule for %s -> %s", srcIP, dstIP)
-
-	// Determine actual destination (with possible rewrite)
+	// This packet only reached the proxy stack because it already matched a
+	// subnet rule during injection (ProxyHandler.HandleIncomingPacket), so
+	// there's no need to re-run subnet matching here for permission - doing
+	// so used to re-derive the DNAT target from a *fresh* rule lookup keyed
+	// on dstIP, which could find no rule for a rewrite target that has no
+	// subnet rule of its own (always the case for a domain-name RewriteTo)
+	// and silently drop the ping even though the connection is legitimately
+	// allowed. Instead, resolve the same way the TCP/UDP handlers do: via
+	// destRewriteTable, which HandleIncomingPacket already populated for
+	// this exact flow keyed by the original destination.
+	//
+	// HandleIncomingPacket never rewrites the destination of ICMP packets,
+	// so dstIP is always the original destination the client pinged. It is
+	// kept as the source of the echo reply: a reply from the DNAT target
+	// instead would not match the request on the client (ping reports
+	// "DIFFERENT ADDRESS", stricter tools such as check_icmp discard it).
 	actualDstIP := dstIP
-	if matchedRule.RewriteTo != "" {
-		resolvedAddr, err := h.proxyHandler.resolveRewriteAddress(matchedRule.RewriteTo)
-		if err != nil {
-			logger.Info("ICMP Handler: Failed to resolve rewrite address %s: %v", matchedRule.RewriteTo, err)
-		} else {
-			actualDstIP = resolvedAddr.String()
-			logger.Info("ICMP Handler: Using rewritten destination %s (original: %s)", actualDstIP, dstIP)
-		}
+	if rewrittenAddr, ok := h.proxyHandler.LookupDestinationRewrite(srcIP, dstIP, 0, uint8(header.ICMPv4ProtocolNumber)); ok {
+		actualDstIP = rewrittenAddr.String()
+		logger.Info("ICMP Handler: Using rewritten destination %s (original: %s)", actualDstIP, dstIP)
 	}
 
 	// Get the full ICMP payload (including the data after the header)
