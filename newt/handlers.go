@@ -405,9 +405,7 @@ func (n *Newt) registerHandlers(ctx context.Context) {
 			return
 		}
 
-		if err := n.client.SendMessage("newt/socket/containers", map[string]interface{}{
-			"containers": containers,
-		}); err != nil {
+		if err := sendContainerList(n.client, containers); err != nil {
 			logger.Error("Failed to send Docker container list: %v", err)
 		} else {
 			logger.Debug("Docker container list sent, count: %d", len(containers))
