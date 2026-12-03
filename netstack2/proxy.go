@@ -42,8 +42,10 @@ type PortRange struct {
 //   - Incoming packets: destination IP is rewritten to the resolved RewriteTo address
 //   - Outgoing packets: source IP is rewritten back to the original destination
 //
-// RewriteTo can be either:
+// RewriteTo can be:
 //   - An IP address with CIDR notation (e.g., "192.168.1.1/32")
+//   - A prefix the same size as DestPrefix (e.g., "192.168.1.0/24" for a
+//     192.168.100.0/24 CIDR alias), which maps each destination host-for-host
 //   - A domain name (e.g., "example.com") which will be resolved at request time
 //
 // This allows transparent proxying where traffic appears to come from the rewritten address
@@ -444,15 +446,62 @@ func (p *ProxyHandler) LookupDestinationRewrite(srcIP, dstIP string, dstPort uin
 	return addr, ok
 }
 
-// resolveRewriteAddress resolves a rewrite address which can be either:
-// - An IP address with CIDR notation (e.g., "192.168.1.1/32") - returns the IP directly
-// - A plain IP address (e.g., "192.168.1.1") - returns the IP directly
-// - A domain name (e.g., "example.com") - performs DNS lookup
-func (p *ProxyHandler) resolveRewriteAddress(rewriteTo string) (netip.Addr, error) {
+// mapPrefixAddress translates dst from the from prefix into the to prefix,
+// keeping dst's host bits: with from 192.168.100.0/24 and to 192.168.1.0/24,
+// 192.168.100.37 maps to 192.168.1.37. It only applies when both prefixes
+// are the same family and size, are not single hosts, and from contains dst.
+func mapPrefixAddress(dst netip.Addr, from, to netip.Prefix) (netip.Addr, bool) {
+	dst = dst.Unmap()
+	from = from.Masked()
+	to = to.Masked()
+
+	if !from.IsValid() || !to.IsValid() || !dst.IsValid() {
+		return netip.Addr{}, false
+	}
+	if from.Addr().BitLen() != to.Addr().BitLen() || from.Bits() != to.Bits() {
+		return netip.Addr{}, false
+	}
+	if to.Bits() >= to.Addr().BitLen() || !from.Contains(dst) {
+		return netip.Addr{}, false
+	}
+
+	dstBytes := dst.AsSlice()
+	toBytes := to.Addr().AsSlice()
+	bits := to.Bits()
+	for i := range toBytes {
+		networkBits := bits - i*8
+		var mask byte
+		switch {
+		case networkBits >= 8:
+			mask = 0xff
+		case networkBits <= 0:
+			mask = 0x00
+		default:
+			mask = byte(0xff << (8 - networkBits))
+		}
+		toBytes[i] = (toBytes[i] & mask) | (dstBytes[i] &^ mask)
+	}
+
+	mapped, ok := netip.AddrFromSlice(toBytes)
+	return mapped, ok
+}
+
+// resolveRewriteAddress resolves a rule's RewriteTo for a packet sent to dst.
+// RewriteTo can be:
+//   - A prefix the same size as the rule's DestPrefix (e.g. "192.168.1.0/24"
+//     for a 192.168.100.0/24 CIDR alias): dst is mapped host-for-host into it
+//   - Any other IP with CIDR notation (e.g., "192.168.1.1/32") - returns the IP directly
+//   - A plain IP address (e.g., "192.168.1.1") - returns the IP directly
+//   - A domain name (e.g., "example.com") - performs DNS lookup
+func (p *ProxyHandler) resolveRewriteAddress(rule *SubnetRule, dst netip.Addr) (netip.Addr, error) {
+	rewriteTo := rule.RewriteTo
 	logger.Debug("Resolving rewrite address: %s", rewriteTo)
 
 	// First, try to parse as a CIDR prefix (e.g., "192.168.1.1/32")
 	if prefix, err := netip.ParsePrefix(rewriteTo); err == nil {
+		if mapped, ok := mapPrefixAddress(dst, rule.DestPrefix, prefix); ok {
+			return mapped, nil
+		}
 		return prefix.Addr(), nil
 	}
 
@@ -672,7 +721,7 @@ func (p *ProxyHandler) HandleIncomingPacket(packet []byte) bool {
 			} else {
 				// New connection - resolve the rewrite address
 				var err error
-				newDst, err = p.resolveRewriteAddress(matchedRule.RewriteTo)
+				newDst, err = p.resolveRewriteAddress(matchedRule, dstAddr)
 				if err != nil {
 					// Failed to resolve, skip DNAT but still proxy the packet
 					logger.Debug("Failed to resolve rewrite address: %v", err)
