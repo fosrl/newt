@@ -236,9 +236,7 @@ func (n *Newt) Start(ctx context.Context) {
 			n.config.DockerEnforceNetworkValidation,
 			func(containers []docker.Container) {
 				logger.Debug("Docker event detected, sending updated container list (%d containers)", len(containers))
-				if err := n.client.SendMessage("newt/socket/containers", map[string]interface{}{
-					"containers": containers,
-				}); err != nil {
+				if err := sendContainerList(n.client, containers); err != nil {
 					logger.Error("Failed to send updated container list after Docker event: %v", err)
 				} else {
 					logger.Debug("Updated container list sent successfully")
