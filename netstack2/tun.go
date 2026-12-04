@@ -394,10 +394,10 @@ func (net *Net) AddProxySubnetRule(rule SubnetRule) {
 }
 
 // RemoveProxySubnetRule removes a subnet rule from the proxy handler
-func (net *Net) RemoveProxySubnetRule(sourcePrefix, destPrefix netip.Prefix) {
+func (net *Net) RemoveProxySubnetRule(sourcePrefix, destPrefix netip.Prefix, resourceId int) {
 	tun := (*netTun)(net)
 	if tun.proxyHandler != nil {
-		tun.proxyHandler.RemoveSubnetRule(sourcePrefix, destPrefix)
+		tun.proxyHandler.RemoveSubnetRule(sourcePrefix, destPrefix, resourceId)
 	}
 }
 
