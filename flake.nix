@@ -25,7 +25,7 @@
           inherit (pkgs) lib;
 
           # Update version when releasing
-          version = "1.19.0";
+          version = "1.22.0";
         in
         {
           default = self.packages.${system}.pangolin-newt;
@@ -33,9 +33,10 @@
           pangolin-newt = pkgs.buildGoModule {
             pname = "pangolin-newt";
             inherit version;
+            go = pkgs.go_1_26;
             src = pkgs.nix-gitignore.gitignoreSource [ ] ./.;
 
-            vendorHash = "sha256-qudAHUCLI0OUEvuki0OeFRhkl5DPaJ6ywL7aWUORA00=";
+            vendorHash = "sha256-6102OzGYL3esWPLTwh5ZRpJuskFxeeXqVxa1hLL7+oU=";
 
             nativeInstallCheckInputs = [ pkgs.versionCheckHook ];
 
@@ -74,8 +75,9 @@
         let
           pkgs = pkgsFor system;
 
+          go = pkgs.go_1_26;
+
           inherit (pkgs)
-            go
             gopls
             gotools
             go-outline

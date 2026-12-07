@@ -1621,7 +1621,7 @@ func (s *WireGuardService) handleRemoveTarget(msg websocket.WSMessage) {
 				logger.Info("Invalid CIDR %s: %v", sp, err)
 				continue
 			}
-			s.tnet.RemoveProxySubnetRule(sourcePrefix, destPrefix)
+			s.tnet.RemoveProxySubnetRule(sourcePrefix, destPrefix, target.ResourceId)
 			logger.Info("Removed target subnet %s with destination %s", sp, target.DestPrefix)
 		}
 	}
@@ -1669,7 +1669,7 @@ func (s *WireGuardService) handleUpdateTarget(msg websocket.WSMessage) {
 				logger.Info("Invalid CIDR %s: %v", sp, err)
 				continue
 			}
-			s.tnet.RemoveProxySubnetRule(sourcePrefix, destPrefix)
+			s.tnet.RemoveProxySubnetRule(sourcePrefix, destPrefix, target.ResourceId)
 			logger.Info("Removed target subnet %s with destination %s", sp, target.DestPrefix)
 		}
 	}

@@ -79,21 +79,25 @@ func (sl *SubnetLookup) addSubnetLocked(rule SubnetRule) {
 	// BART masks prefixes internally, so we need to match that behavior in our bookkeeping
 	canonicalDestPrefix := rule.DestPrefix.Masked()
 
-	// Add rule to destination trie
-	// Original behavior: overwrite if same (sourcePrefix, destPrefix) exists
-	// Store as single-element slice to match original overwrite behavior
-	destTriePtr.trie.Insert(canonicalDestPrefix, []*SubnetRule{rulePtr})
+	// Several resources may share the same (sourcePrefix, destPrefix), e.g. two
+	// host resources on one IP with different ports. They coexist; only a rule
+	// of the same resource is replaced.
+	existing, _ := destTriePtr.trie.Get(canonicalDestPrefix)
+	destTriePtr.trie.Insert(canonicalDestPrefix, append(withoutRule(existing, canonicalSourcePrefix, canonicalDestPrefix, rule.ResourceId), rulePtr))
+	destTriePtr.rules = append(withoutRule(destTriePtr.rules, canonicalSourcePrefix, canonicalDestPrefix, rule.ResourceId), rulePtr)
+}
 
-	// Update destTriePtr.rules - remove old rule with same canonical prefix if exists, then add new one
-	// Use canonical comparison to handle cases like 10.0.0.5/24 vs 10.0.0.0/24
-	newRules := make([]*SubnetRule, 0, len(destTriePtr.rules)+1)
-	for _, r := range destTriePtr.rules {
-		if !prefixEqual(r.DestPrefix, canonicalDestPrefix) || !prefixEqual(r.SourcePrefix, canonicalSourcePrefix) {
-			newRules = append(newRules, r)
+// withoutRule returns a new slice holding rules except the one identified by
+// (sourcePrefix, destPrefix, resourceId). Prefixes are compared canonically to
+// handle cases like 10.0.0.5/24 vs 10.0.0.0/24.
+func withoutRule(rules []*SubnetRule, sourcePrefix, destPrefix netip.Prefix, resourceId int) []*SubnetRule {
+	kept := make([]*SubnetRule, 0, len(rules)+1)
+	for _, r := range rules {
+		if r.ResourceId != resourceId || !prefixEqual(r.DestPrefix, destPrefix) || !prefixEqual(r.SourcePrefix, sourcePrefix) {
+			kept = append(kept, r)
 		}
 	}
-	newRules = append(newRules, rulePtr)
-	destTriePtr.rules = newRules
+	return kept
 }
 
 // ReplaceAll atomically replaces the entire rule set with the given rules.
@@ -111,8 +115,9 @@ func (sl *SubnetLookup) ReplaceAll(rules []SubnetRule) {
 	}
 }
 
-// RemoveSubnet removes a subnet rule from the lookup table
-func (sl *SubnetLookup) RemoveSubnet(sourcePrefix, destPrefix netip.Prefix) {
+// RemoveSubnet removes the rule of resourceId for (sourcePrefix, destPrefix),
+// leaving rules of other resources on the same prefixes in place.
+func (sl *SubnetLookup) RemoveSubnet(sourcePrefix, destPrefix netip.Prefix, resourceId int) {
 	sl.mu.Lock()
 	defer sl.mu.Unlock()
 
@@ -125,19 +130,13 @@ func (sl *SubnetLookup) RemoveSubnet(sourcePrefix, destPrefix netip.Prefix) {
 		return
 	}
 
-	// Remove the rule - original behavior: delete exact (sourcePrefix, destPrefix) combination
-	// BART masks prefixes internally, so Delete works with canonical form
-	destTriePtr.trie.Delete(canonicalDestPrefix)
-
-	// Also remove from destTriePtr.rules using canonical comparison
-	// This ensures we remove rules even if they were added with host bits set
-	newDestRules := make([]*SubnetRule, 0, len(destTriePtr.rules))
-	for _, r := range destTriePtr.rules {
-		if !prefixEqual(r.DestPrefix, canonicalDestPrefix) || !prefixEqual(r.SourcePrefix, canonicalSourcePrefix) {
-			newDestRules = append(newDestRules, r)
-		}
+	existing, _ := destTriePtr.trie.Get(canonicalDestPrefix)
+	if remaining := withoutRule(existing, canonicalSourcePrefix, canonicalDestPrefix, resourceId); len(remaining) > 0 {
+		destTriePtr.trie.Insert(canonicalDestPrefix, remaining)
+	} else {
+		destTriePtr.trie.Delete(canonicalDestPrefix)
 	}
-	destTriePtr.rules = newDestRules
+	destTriePtr.rules = withoutRule(destTriePtr.rules, canonicalSourcePrefix, canonicalDestPrefix, resourceId)
 
 	// Check if the trie is actually empty using BART's Size() method
 	// This is more efficient than iterating and ensures we clean up empty tries
@@ -197,11 +196,14 @@ func (sl *SubnetLookup) Match(srcIP, dstIP netip.Addr, port uint16, proto tcpip.
 			}
 
 			// Step 3: Check each rule for ICMP and port restrictions
+			icmpDisabled := false
 			for _, rule := range rules {
 				// Handle ICMP before port range check — ICMP has no ports
 				if proto == header.ICMPv4ProtocolNumber || proto == header.ICMPv6ProtocolNumber {
 					if rule.DisableIcmp {
-						return nil
+						// Another resource on the same prefixes may still allow ICMP
+						icmpDisabled = true
+						continue
 					}
 					// ICMP is allowed; port ranges don't apply to ICMP
 					return rule
@@ -229,6 +231,10 @@ func (sl *SubnetLookup) Match(srcIP, dstIP netip.Addr, port uint16, proto tcpip.
 						// Port matches but protocol doesn't - continue checking other ranges
 					}
 				}
+			}
+
+			if icmpDisabled {
+				return nil
 			}
 
 			if !isCatchAll {

@@ -82,6 +82,21 @@ func DarwinAddRouteWithSource(destination string, gateway string, interfaceName 
 		return nil
 	}
 
+	if !darwinRouteSocketDisabled() {
+		err := darwinRouteSocketAdd(destination, gateway, interfaceName, sourceIP)
+		if err == nil {
+			logger.Debug("Added route %s (gateway %q, interface %q, source %q) via routing socket", destination, gateway, interfaceName, sourceIP)
+			return nil
+		}
+		if isRouteSocketExists(err) {
+			// route(8) would fail the same way
+			return fmt.Errorf("route add %s failed: %w", destination, err)
+		}
+		if !errors.Is(err, errRouteSocketUnsupported) {
+			logger.Warn("Adding route %s via routing socket failed (%v), retrying with route(8)", destination, err)
+		}
+	}
+
 	var args []string
 
 	if gateway != "" {
@@ -116,6 +131,21 @@ func DarwinRemoveRoute(destination string) error {
 	}
 	if NativeConfigDisabled {
 		return nil
+	}
+
+	if !darwinRouteSocketDisabled() {
+		err := darwinRouteSocketDelete(destination)
+		if err == nil {
+			logger.Debug("Removed route %s via routing socket", destination)
+			return nil
+		}
+		if isRouteSocketNotFound(err) {
+			// route(8) would fail the same way
+			return fmt.Errorf("route delete %s failed: %w", destination, err)
+		}
+		if !errors.Is(err, errRouteSocketUnsupported) {
+			logger.Warn("Removing route %s via routing socket failed (%v), retrying with route(8)", destination, err)
+		}
 	}
 
 	cmd := exec.Command("route", "-q", "-n", "delete", "-inet", destination)

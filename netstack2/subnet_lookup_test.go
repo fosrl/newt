@@ -124,6 +124,77 @@ func TestMatch_ICMPDisabledOnSpecificResource_HardDeniesRegardlessOfExitNode(t *
 	}
 }
 
+func TestMatch_ResourcesSharingPrefixesCoexist(t *testing.T) {
+	sl := NewSubnetLookup()
+	dest := netip.MustParsePrefix("192.168.0.10/32")
+	ip := dest.Addr()
+
+	sl.AddSubnet(SubnetRule{
+		SourcePrefix: clientPrefix,
+		DestPrefix:   dest,
+		PortRanges:   []PortRange{{Min: 22, Max: 22, Protocol: "tcp"}},
+		ResourceId:   1,
+	})
+	sl.AddSubnet(SubnetRule{
+		SourcePrefix: clientPrefix,
+		DestPrefix:   dest,
+		PortRanges:   []PortRange{{Min: 443, Max: 443, Protocol: "tcp"}},
+		ResourceId:   2,
+	})
+
+	for port, want := range map[uint16]int{22: 1, 443: 2} {
+		rule := sl.Match(clientIP, ip, port, header.TCPProtocolNumber)
+		if rule == nil || rule.ResourceId != want {
+			t.Fatalf("port %d: expected ResourceId=%d, got %v", port, want, rule)
+		}
+	}
+
+	sl.RemoveSubnet(clientPrefix, dest, 1)
+
+	if rule := sl.Match(clientIP, ip, 22, header.TCPProtocolNumber); rule != nil {
+		t.Fatalf("port 22: expected nil after removing resource 1, got ResourceId=%d", rule.ResourceId)
+	}
+	if rule := sl.Match(clientIP, ip, 443, header.TCPProtocolNumber); rule == nil || rule.ResourceId != 2 {
+		t.Fatalf("port 443: expected ResourceId=2 to survive removal of resource 1, got %v", rule)
+	}
+
+	sl.RemoveSubnet(clientPrefix, dest, 2)
+	if rules := sl.GetAllRules(); len(rules) != 0 {
+		t.Fatalf("expected no rules left, got %d", len(rules))
+	}
+}
+
+func TestMatch_ICMPAllowedIfAnyResourceOnPrefixAllowsIt(t *testing.T) {
+	dest := netip.MustParsePrefix("192.168.0.10/32")
+	disabled := SubnetRule{SourcePrefix: clientPrefix, DestPrefix: dest, DisableIcmp: true, ResourceId: 1}
+	enabled := SubnetRule{SourcePrefix: clientPrefix, DestPrefix: dest, ResourceId: 2}
+
+	for _, order := range [][]SubnetRule{{disabled, enabled}, {enabled, disabled}} {
+		sl := NewSubnetLookup()
+		for _, r := range order {
+			sl.AddSubnet(r)
+		}
+		if rule := sl.Match(clientIP, dest.Addr(), 0, header.ICMPv4ProtocolNumber); rule == nil || rule.ResourceId != 2 {
+			t.Fatalf("insert order %d,%d: expected ICMP match on ResourceId=2, got %v", order[0].ResourceId, order[1].ResourceId, rule)
+		}
+	}
+}
+
+func TestAddSubnet_SameResourceReplaces(t *testing.T) {
+	sl := NewSubnetLookup()
+	dest := netip.MustParsePrefix("192.168.0.10/32")
+
+	sl.AddSubnet(SubnetRule{SourcePrefix: clientPrefix, DestPrefix: dest, PortRanges: []PortRange{{Min: 22, Max: 22}}, ResourceId: 1})
+	sl.AddSubnet(SubnetRule{SourcePrefix: clientPrefix, DestPrefix: dest, PortRanges: []PortRange{{Min: 443, Max: 443}}, ResourceId: 1})
+
+	if rule := sl.Match(clientIP, dest.Addr(), 22, header.TCPProtocolNumber); rule != nil {
+		t.Fatal("port 22: expected replaced rule to be gone")
+	}
+	if rules := sl.GetAllRules(); len(rules) != 1 {
+		t.Fatalf("expected 1 rule, got %d", len(rules))
+	}
+}
+
 func TestMatch_ExitNodeOnlyMatchesWhenNoSpecificResourceCovers(t *testing.T) {
 	sl := NewSubnetLookup()
 

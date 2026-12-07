@@ -39,6 +39,12 @@ type Manager struct {
 	updateChan chan struct{}       // signals the goroutine to refresh exit nodes
 	publicDNS  []string
 
+	// triggerAddrCache holds the addresses TriggerHolePunch resolved for each
+	// exit node, so a burst of on-demand punches doesn't look up the same
+	// names again every time. Keyed by endpoint and relay port.
+	triggerAddrCache   map[string]cachedExitNodeAddrs
+	triggerAddrCacheMu sync.Mutex
+
 	// disabled, when true, makes Start/StartMultipleExitNodes/TriggerHolePunch
 	// no-ops so no UDP hole punch packet is ever sent - e.g. a user-configured
 	// "disable hole punching" setting must fully suppress outbound hole punch
@@ -112,8 +118,13 @@ func (m *Manager) SetToken(token string) {
 // endpoints.  The servers must be in "host:port" format (e.g. "8.8.8.8:53").
 func (m *Manager) SetPublicDNS(servers []string) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	m.publicDNS = servers
+	m.mu.Unlock()
+
+	// Resolve again with the new servers.
+	m.triggerAddrCacheMu.Lock()
+	m.triggerAddrCache = nil
+	m.triggerAddrCacheMu.Unlock()
 }
 
 // IsRunning returns whether hole punching is currently active
@@ -339,6 +350,43 @@ func (m *Manager) resolveExitNodeAddrs(exitNode ExitNode) ([]*net.UDPAddr, error
 	return addrs, nil
 }
 
+// triggerAddrCacheTTL is how long TriggerHolePunch reuses an exit node's
+// resolved addresses. Short, so a DNS change still takes effect quickly.
+const triggerAddrCacheTTL = 30 * time.Second
+
+type cachedExitNodeAddrs struct {
+	addrs      []*net.UDPAddr
+	resolvedAt time.Time
+}
+
+// resolveExitNodeAddrsCached is resolveExitNodeAddrs with a short cache, for
+// TriggerHolePunch: a client adding thousands of peers can ask for many
+// on-demand punches in a row.
+func (m *Manager) resolveExitNodeAddrsCached(exitNode ExitNode) ([]*net.UDPAddr, error) {
+	key := net.JoinHostPort(exitNode.Endpoint, strconv.Itoa(int(exitNode.RelayPort)))
+
+	m.triggerAddrCacheMu.Lock()
+	cached, ok := m.triggerAddrCache[key]
+	m.triggerAddrCacheMu.Unlock()
+	if ok && time.Since(cached.resolvedAt) < triggerAddrCacheTTL {
+		return cached.addrs, nil
+	}
+
+	addrs, err := m.resolveExitNodeAddrs(exitNode)
+	if err != nil {
+		return nil, err
+	}
+
+	m.triggerAddrCacheMu.Lock()
+	if m.triggerAddrCache == nil {
+		m.triggerAddrCache = make(map[string]cachedExitNodeAddrs)
+	}
+	m.triggerAddrCache[key] = cachedExitNodeAddrs{addrs: addrs, resolvedAt: time.Now()}
+	m.triggerAddrCacheMu.Unlock()
+
+	return addrs, nil
+}
+
 // TriggerHolePunch sends an immediate hole punch packet to all configured exit nodes
 // This is useful for triggering hole punching on demand without waiting for the interval
 func (m *Manager) TriggerHolePunch() error {
@@ -366,7 +414,7 @@ func (m *Manager) TriggerHolePunch() error {
 	// Send hole punch to all exit nodes
 	successCount := 0
 	for _, exitNode := range currentExitNodes {
-		remoteAddrs, err := m.resolveExitNodeAddrs(exitNode)
+		remoteAddrs, err := m.resolveExitNodeAddrsCached(exitNode)
 		if err != nil {
 			logger.Warn("Failed to resolve endpoint %s: %v", exitNode.Endpoint, err)
 			continue
