@@ -48,7 +48,7 @@ Targets default to `<service>.<namespace>.svc` and the first Service port. Docke
 
 ### Binary
 
-Make sure to have Go 1.25 installed.
+Make sure to have Go 1.26 installed.
 
 ```bash
 make
