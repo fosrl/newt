@@ -280,11 +280,11 @@ func (p *ProxyHandler) IsBlocked() bool {
 }
 
 // RemoveSubnetRule removes a subnet from the proxy handler
-func (p *ProxyHandler) RemoveSubnetRule(sourcePrefix, destPrefix netip.Prefix) {
+func (p *ProxyHandler) RemoveSubnetRule(sourcePrefix, destPrefix netip.Prefix, resourceId int) {
 	if p == nil || !p.enabled {
 		return
 	}
-	p.subnetLookup.RemoveSubnet(sourcePrefix, destPrefix)
+	p.subnetLookup.RemoveSubnet(sourcePrefix, destPrefix, resourceId)
 }
 
 // ReplaceAllSubnetRules atomically replaces the full set of subnet rules.
