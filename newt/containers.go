@@ -118,12 +118,23 @@ func (n *Newt) onDockerContainers(dockerContainers []docker.Container) {
 }
 
 // onKubernetesServices handles a changed Kubernetes Service list.
-func (n *Newt) onKubernetesServices(_ []docker.Container) {
-	containers, err := n.collectContainers()
-	if err != nil {
-		logger.Error("Failed to list containers after Kubernetes Service change: %v", err)
-		return
+//
+// It uses the Services it is given rather than reading them back through
+// n.k8sMonitor: the monitor delivers the initial list from inside Start(),
+// before n.k8sMonitor is assigned, and reading it then would send a list
+// without the Services, which the server treats as "delete them".
+func (n *Newt) onKubernetesServices(services []docker.Container) {
+	containers := []docker.Container{}
+	if n.config.DockerSocket != "" {
+		dockerContainers, err := docker.ListContainers(n.config.DockerSocket, n.config.DockerEnforceNetworkValidation)
+		if err != nil {
+			logger.Error("Failed to list Docker containers after Kubernetes Service change: %v", err)
+			return
+		}
+		containers = append(containers, dockerContainers...)
 	}
+	containers = append(containers, services...)
+
 	logger.Debug("Kubernetes Service change detected, sending updated container list (%d entries)", len(containers))
 	if err := n.sendContainers(containers); err != nil {
 		logger.Error("Failed to send updated container list after Kubernetes Service change: %v", err)
