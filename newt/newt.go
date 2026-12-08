@@ -251,7 +251,7 @@ func (n *Newt) Start(ctx context.Context) {
 	}
 
 	if n.config.Kubernetes {
-		monitor, err := k8s.NewMonitor(n.config.Kubeconfig, n.config.KubernetesNamespace, n.onKubernetesServices)
+		monitor, err := k8s.NewMonitor(n.config.Kubeconfig, n.config.KubernetesNamespace, n.config.KubernetesOwnNamespace, n.onKubernetesServices)
 		if err != nil {
 			logger.Error("Failed to create Kubernetes Service monitor: %v", err)
 		} else if err := monitor.Start(); err != nil {

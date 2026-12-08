@@ -57,9 +57,10 @@ type Config struct {
 	DockerEnforceNetworkValidation bool
 
 	// Kubernetes
-	Kubernetes          bool
-	KubernetesNamespace string
-	Kubeconfig          string
+	Kubernetes             bool
+	KubernetesNamespace    string
+	KubernetesOwnNamespace bool
+	Kubeconfig             string
 
 	// Auth daemon
 	AuthDaemonKey                    string

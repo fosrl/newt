@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -31,6 +33,10 @@ const (
 	resyncPeriod = 10 * time.Minute
 
 	syncTimeout = 30 * time.Second
+
+	// serviceAccountNamespaceFile holds the namespace of the pod's
+	// ServiceAccount when running in a cluster.
+	serviceAccountNamespaceFile = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
 )
 
 // Callback receives the full list of annotated Services every time it changes.
@@ -54,11 +60,24 @@ type Monitor struct {
 
 // NewMonitor creates a Monitor. kubeconfig may be empty to use the in-cluster
 // configuration, falling back to the default kubeconfig lookup (KUBECONFIG,
-// ~/.kube/config). An empty namespace watches all namespaces.
-func NewMonitor(kubeconfig, namespace string, callback Callback) (*Monitor, error) {
-	cfg, err := buildConfig(kubeconfig)
+// ~/.kube/config). An empty namespace watches all namespaces, unless
+// ownNamespace is set, in which case only the namespace Newt runs in is
+// watched. An explicit namespace takes precedence over ownNamespace.
+func NewMonitor(kubeconfig, namespace string, ownNamespace bool, callback Callback) (*Monitor, error) {
+	cfg, inCluster, err := buildConfig(kubeconfig)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load Kubernetes configuration: %w", err)
+	}
+
+	if ownNamespace {
+		if namespace != "" {
+			logger.Warn("Both a Kubernetes namespace (%q) and own-namespace are set; watching %q", namespace, namespace)
+		} else {
+			namespace, err = resolveOwnNamespace(kubeconfig, inCluster)
+			if err != nil {
+				return nil, fmt.Errorf("failed to determine Newt's own Kubernetes namespace: %w", err)
+			}
+		}
 	}
 
 	clientset, err := kubernetes.NewForConfig(cfg)
@@ -73,18 +92,57 @@ func newMonitor(client kubernetes.Interface, namespace string, callback Callback
 	return &Monitor{client: client, namespace: namespace, callback: callback}
 }
 
-func buildConfig(kubeconfig string) (*rest.Config, error) {
+// buildConfig returns the client configuration and whether it is the
+// in-cluster configuration.
+func buildConfig(kubeconfig string) (*rest.Config, bool, error) {
 	if kubeconfig == "" {
 		if cfg, err := rest.InClusterConfig(); err == nil {
-			return cfg, nil
+			return cfg, true, nil
 		}
 	}
 
+	cfg, err := kubeconfigLoader(kubeconfig).ClientConfig()
+	return cfg, false, err
+}
+
+func kubeconfigLoader(kubeconfig string) clientcmd.ClientConfig {
 	rules := clientcmd.NewDefaultClientConfigLoadingRules()
 	if kubeconfig != "" {
 		rules.ExplicitPath = kubeconfig
 	}
-	return clientcmd.NewNonInteractiveDeferredLoadingClientConfig(rules, &clientcmd.ConfigOverrides{}).ClientConfig()
+	return clientcmd.NewNonInteractiveDeferredLoadingClientConfig(rules, &clientcmd.ConfigOverrides{})
+}
+
+// resolveOwnNamespace returns the namespace Newt runs in. In a cluster that is
+// POD_NAMESPACE (set through the downward API) or else the namespace of the
+// pod's ServiceAccount. Outside a cluster it is the namespace of the
+// kubeconfig's current context.
+func resolveOwnNamespace(kubeconfig string, inCluster bool) (string, error) {
+	if !inCluster {
+		ns, _, err := kubeconfigLoader(kubeconfig).Namespace()
+		if err != nil {
+			return "", err
+		}
+		if ns == "" {
+			return "", fmt.Errorf("the kubeconfig's current context has no namespace")
+		}
+		return ns, nil
+	}
+	return inClusterNamespace(os.Getenv("POD_NAMESPACE"), serviceAccountNamespaceFile)
+}
+
+func inClusterNamespace(podNamespace, saFile string) (string, error) {
+	if ns := strings.TrimSpace(podNamespace); ns != "" {
+		return ns, nil
+	}
+	data, err := os.ReadFile(saFile)
+	if err != nil {
+		return "", fmt.Errorf("POD_NAMESPACE is not set and %s could not be read: %w", saFile, err)
+	}
+	if ns := strings.TrimSpace(string(data)); ns != "" {
+		return ns, nil
+	}
+	return "", fmt.Errorf("POD_NAMESPACE is not set and %s is empty", saFile)
 }
 
 // Start begins watching Services. It returns once the informer cache has

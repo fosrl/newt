@@ -1,6 +1,8 @@
 package k8s
 
 import (
+	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 	"time"
@@ -70,6 +72,37 @@ public-resources:
 		"pangolin.public-resources.web.auth.sso-roles[0]": "Member",
 		"pangolin.public-resources.web.targets[0].method": "http",
 		"pangolin.public-resources.web.targets[0].port":   "8080",
+	}
+	if !reflect.DeepEqual(labels, want) {
+		t.Fatalf("got %v\nwant %v", labels, want)
+	}
+}
+
+func TestAnnotationsToLabels_EnvInterpolation(t *testing.T) {
+	t.Setenv("K8S_TEST_DOMAIN", "web.example.com")
+	t.Setenv("K8S_TEST_PORT", "8080")
+
+	labels, warnings := AnnotationsToLabels(map[string]string{
+		"pangolin.net/blueprint": `
+public-resources:
+  web:
+    full-domain: "{{env.K8S_TEST_DOMAIN}}"
+    targets:
+      - port: {{env.K8S_TEST_PORT}}
+`,
+		"pangolin.public-resources.web.name":     "Web {{env.K8S_TEST_DOMAIN}}",
+		"pangolin.public-resources.web.protocol": "{{env.K8S_TEST_UNSET}}",
+		"pangolin.public-resources.web.ssl":      "{{other.thing}}",
+	})
+	if len(warnings) != 0 {
+		t.Fatalf("unexpected warnings: %v", warnings)
+	}
+	want := map[string]string{
+		"pangolin.public-resources.web.name":            "Web web.example.com",
+		"pangolin.public-resources.web.protocol":        "",
+		"pangolin.public-resources.web.ssl":             "{{other.thing}}",
+		"pangolin.public-resources.web.full-domain":     "web.example.com",
+		"pangolin.public-resources.web.targets[0].port": "8080",
 	}
 	if !reflect.DeepEqual(labels, want) {
 		t.Fatalf("got %v\nwant %v", labels, want)
@@ -186,5 +219,52 @@ func TestMonitorReportsServiceChanges(t *testing.T) {
 	got = next()
 	if len(got) != 1 || got[0].Name != "web.apps.svc" {
 		t.Fatalf("expected only web after delete, got %+v", got)
+	}
+}
+
+func TestInClusterNamespace(t *testing.T) {
+	dir := t.TempDir()
+	saFile := filepath.Join(dir, "namespace")
+	if err := os.WriteFile(saFile, []byte("from-sa\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if ns, err := inClusterNamespace("from-env", saFile); err != nil || ns != "from-env" {
+		t.Fatalf("POD_NAMESPACE should win: got %q, %v", ns, err)
+	}
+	if ns, err := inClusterNamespace("", saFile); err != nil || ns != "from-sa" {
+		t.Fatalf("expected ServiceAccount namespace: got %q, %v", ns, err)
+	}
+	if _, err := inClusterNamespace("", filepath.Join(dir, "missing")); err == nil {
+		t.Fatal("expected an error with no POD_NAMESPACE and no ServiceAccount file")
+	}
+}
+
+func TestResolveOwnNamespaceFromKubeconfig(t *testing.T) {
+	kubeconfig := filepath.Join(t.TempDir(), "config")
+	const cfg = `apiVersion: v1
+kind: Config
+clusters:
+- name: c
+  cluster:
+    server: https://127.0.0.1:6443
+users:
+- name: u
+  user:
+    token: x
+contexts:
+- name: ctx
+  context:
+    cluster: c
+    user: u
+    namespace: team-a
+current-context: ctx
+`
+	if err := os.WriteFile(kubeconfig, []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ns, err := resolveOwnNamespace(kubeconfig, false)
+	if err != nil || ns != "team-a" {
+		t.Fatalf("expected context namespace team-a: got %q, %v", ns, err)
 	}
 }
