@@ -76,6 +76,37 @@ public-resources:
 	}
 }
 
+func TestAnnotationsToLabels_EnvInterpolation(t *testing.T) {
+	t.Setenv("K8S_TEST_DOMAIN", "web.example.com")
+	t.Setenv("K8S_TEST_PORT", "8080")
+
+	labels, warnings := AnnotationsToLabels(map[string]string{
+		"pangolin.net/blueprint": `
+public-resources:
+  web:
+    full-domain: "{{env.K8S_TEST_DOMAIN}}"
+    targets:
+      - port: {{env.K8S_TEST_PORT}}
+`,
+		"pangolin.public-resources.web.name":     "Web {{env.K8S_TEST_DOMAIN}}",
+		"pangolin.public-resources.web.protocol": "{{env.K8S_TEST_UNSET}}",
+		"pangolin.public-resources.web.ssl":      "{{other.thing}}",
+	})
+	if len(warnings) != 0 {
+		t.Fatalf("unexpected warnings: %v", warnings)
+	}
+	want := map[string]string{
+		"pangolin.public-resources.web.name":            "Web web.example.com",
+		"pangolin.public-resources.web.protocol":        "",
+		"pangolin.public-resources.web.ssl":             "{{other.thing}}",
+		"pangolin.public-resources.web.full-domain":     "web.example.com",
+		"pangolin.public-resources.web.targets[0].port": "8080",
+	}
+	if !reflect.DeepEqual(labels, want) {
+		t.Fatalf("got %v\nwant %v", labels, want)
+	}
+}
+
 func TestAnnotationsToLabels_Invalid(t *testing.T) {
 	labels, warnings := AnnotationsToLabels(map[string]string{
 		"pangolin.public-resources.web":            "x", // too short

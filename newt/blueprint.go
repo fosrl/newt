@@ -4,30 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"os"
-	"regexp"
-	"strings"
 	"time"
 
+	"github.com/fosrl/newt/internal/blueprintenv"
 	"github.com/fosrl/newt/logger"
 	"github.com/fosrl/newt/websocket"
 	"github.com/fsnotify/fsnotify"
 	"gopkg.in/yaml.v3"
 )
-
-// interpolateBlueprint replaces {{env.VAR}} tokens with their environment variable values.
-func interpolateBlueprint(data []byte) []byte {
-	re := regexp.MustCompile(`\{\{([^}]+)\}\}`)
-	return re.ReplaceAllFunc(data, func(match []byte) []byte {
-		inner := strings.TrimSpace(string(match[2 : len(match)-2]))
-
-		if strings.HasPrefix(inner, "env.") {
-			varName := strings.TrimPrefix(inner, "env.")
-			return []byte(os.Getenv(varName))
-		}
-
-		return match
-	})
-}
 
 func sendBlueprint(client *websocket.Client, file string) error {
 	if file == "" {
@@ -39,7 +23,7 @@ func sendBlueprint(client *websocket.Client, file string) error {
 		return nil
 	}
 
-	blueprintData = interpolateBlueprint(blueprintData)
+	blueprintData = []byte(blueprintenv.Interpolate(string(blueprintData)))
 
 	var yamlObj interface{}
 	if err := yaml.Unmarshal(blueprintData, &yamlObj); err != nil {

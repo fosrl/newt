@@ -7,6 +7,8 @@ import (
 	"strings"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/fosrl/newt/internal/blueprintenv"
 )
 
 const (
@@ -57,13 +59,17 @@ func HasPangolinAnnotations(annotations map[string]string) bool {
 //   - A pangolin.net/blueprint annotation containing a YAML snippet with the
 //     same structure as a blueprint file.
 //
+// {{env.VAR}} placeholders in annotation values and in the blueprint snippet
+// are replaced with Newt's own environment variables, as they are in a
+// blueprint file. The snippet is substituted before it is parsed as YAML.
+//
 // Annotations that are not Pangolin annotations are ignored. Problems with
 // individual annotations are returned as warnings and do not abort conversion.
 func AnnotationsToLabels(annotations map[string]string) (labels map[string]string, warnings []error) {
 	labels = make(map[string]string)
 
 	if raw, ok := annotations[blueprintAnnotation]; ok {
-		if err := blueprintToLabels(raw, labels); err != nil {
+		if err := blueprintToLabels(blueprintenv.Interpolate(raw), labels); err != nil {
 			warnings = append(warnings, fmt.Errorf("annotation %s: %w", blueprintAnnotation, err))
 		}
 	}
@@ -94,7 +100,7 @@ func AnnotationsToLabels(annotations map[string]string) (labels map[string]strin
 			warnings = append(warnings, fmt.Errorf("annotation %s: %w", key, err))
 			continue
 		}
-		labels[label] = annotations[key]
+		labels[label] = blueprintenv.Interpolate(annotations[key])
 	}
 
 	return labels, warnings
