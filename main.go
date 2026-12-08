@@ -101,7 +101,7 @@ func runNewtMain(ctx context.Context) {
 		logger.Debug("Docker Socket: %v", cfg.DockerSocket)
 	}
 	if cfg.Kubernetes {
-		logger.Debug("Kubernetes Service watching enabled (namespace: %q)", cfg.KubernetesNamespace)
+		logger.Debug("Kubernetes Service watching enabled (namespace: %q, own namespace: %v)", cfg.KubernetesNamespace, cfg.KubernetesOwnNamespace)
 	}
 	if cfg.MTU != 0 {
 		logger.Debug("MTU: %v", cfg.MTU)

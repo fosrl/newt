@@ -83,9 +83,10 @@ type fileSettings struct {
 	DockerSocket                   *string `json:"dockerSocket"`
 	DockerEnforceNetworkValidation *bool   `json:"dockerEnforceNetworkValidation"`
 
-	Kubernetes          *bool   `json:"kubernetes"`
-	KubernetesNamespace *string `json:"kubernetesNamespace"`
-	Kubeconfig          *string `json:"kubeconfig"`
+	Kubernetes             *bool   `json:"kubernetes"`
+	KubernetesNamespace    *string `json:"kubernetesNamespace"`
+	KubernetesOwnNamespace *bool   `json:"kubernetesOwnNamespace"`
+	Kubeconfig             *string `json:"kubeconfig"`
 
 	AuthDaemonKey                    *string `json:"adPreSharedKey"`
 	AuthDaemonPrincipalsFile         *string `json:"adPrincipalsFile"`
@@ -417,6 +418,7 @@ func Load(opts Options) (newtpkg.Config, error) {
 
 		applyBool(&cfg.Kubernetes, fileCfg.Kubernetes, "kubernetes", sources, sourceFile)
 		applyStr(&cfg.KubernetesNamespace, fileCfg.KubernetesNamespace, "kubernetes-namespace", sources, sourceFile)
+		applyBool(&cfg.KubernetesOwnNamespace, fileCfg.KubernetesOwnNamespace, "kubernetes-own-namespace", sources, sourceFile)
 		applyStr(&cfg.Kubeconfig, fileCfg.Kubeconfig, "kubeconfig", sources, sourceFile)
 
 		applyStr(&cfg.AuthDaemonKey, fileCfg.AuthDaemonKey, "ad-pre-shared-key", sources, sourceFile)
@@ -488,6 +490,7 @@ func Load(opts Options) (newtpkg.Config, error) {
 
 	applyEnvBool(&cfg.Kubernetes, "KUBERNETES_ENABLED", "kubernetes", sources)
 	applyEnvStr(&cfg.KubernetesNamespace, "KUBERNETES_NAMESPACE", "kubernetes-namespace", sources)
+	applyEnvBool(&cfg.KubernetesOwnNamespace, "KUBERNETES_OWN_NAMESPACE", "kubernetes-own-namespace", sources)
 	applyEnvStr(&cfg.Kubeconfig, "KUBERNETES_KUBECONFIG", "kubeconfig", sources)
 
 	applyEnvStr(&cfg.AuthDaemonKey, "AD_KEY", "ad-pre-shared-key", sources)
@@ -540,6 +543,7 @@ func Load(opts Options) (newtpkg.Config, error) {
 	origNative, origNativeMain, origInterfaceMain := cfg.UseNativeInterface, cfg.UseNativeMainInterface, cfg.NativeMainInterfaceName
 	origDisableClients, origDisableSSH, origEnforceHC := cfg.DisableClients, cfg.DisableSSH, cfg.EnforceHealthcheckCert
 	origKubernetes, origKubernetesNamespace, origKubeconfig := cfg.Kubernetes, cfg.KubernetesNamespace, cfg.Kubeconfig
+	origKubernetesOwnNamespace := cfg.KubernetesOwnNamespace
 	origDockerSocket, origPingInterval, origPingTimeout := cfg.DockerSocket, pingIntervalStr, pingTimeoutStr
 	origUDPIdle, origProvisioningKey, origName := udpProxyIdleTimeoutStr, cfg.ProvisioningKey, cfg.NewtName
 	origTLSCert, origTLSKey, origDockerEnforce := cfg.TLSClientCert, cfg.TLSClientKey, dockerEnforceStr
@@ -576,6 +580,7 @@ func Load(opts Options) (newtpkg.Config, error) {
 	fs.StringVar(&cfg.DockerSocket, "docker-socket", cfg.DockerSocket, "Path or address to Docker socket (typically unix:///var/run/docker.sock)")
 	fs.BoolVar(&cfg.Kubernetes, "kubernetes", cfg.Kubernetes, "Watch Kubernetes Services annotated with pangolin.* and create resources from them")
 	fs.StringVar(&cfg.KubernetesNamespace, "kubernetes-namespace", cfg.KubernetesNamespace, "Only watch Services in this namespace (default: all namespaces)")
+	fs.BoolVar(&cfg.KubernetesOwnNamespace, "kubernetes-own-namespace", cfg.KubernetesOwnNamespace, "Only watch Services in the namespace Newt runs in (ignored when --kubernetes-namespace is set)")
 	fs.StringVar(&cfg.Kubeconfig, "kubeconfig", cfg.Kubeconfig, "Path to a kubeconfig file (default: in-cluster config, then KUBECONFIG / ~/.kube/config)")
 	fs.StringVar(&pingIntervalStr, "ping-interval", pingIntervalStr, "Interval for pinging the server (default 15s)")
 	fs.StringVar(&pingTimeoutStr, "ping-timeout", pingTimeoutStr, "Timeout for each ping (default 7s)")
@@ -648,6 +653,7 @@ func Load(opts Options) (newtpkg.Config, error) {
 	markCLI("docker-socket", cfg.DockerSocket != origDockerSocket)
 	markCLI("kubernetes", cfg.Kubernetes != origKubernetes)
 	markCLI("kubernetes-namespace", cfg.KubernetesNamespace != origKubernetesNamespace)
+	markCLI("kubernetes-own-namespace", cfg.KubernetesOwnNamespace != origKubernetesOwnNamespace)
 	markCLI("kubeconfig", cfg.Kubeconfig != origKubeconfig)
 	markCLI("ping-interval", pingIntervalStr != origPingInterval)
 	markCLI("ping-timeout", pingTimeoutStr != origPingTimeout)
@@ -817,9 +823,10 @@ func printShowConfig(cfg newtpkg.Config, sources map[string]string, configPath, 
 	fmt.Printf("  docker-enforce-network-validation = %s [%s]\n", dockerEnforceStr, getSource("docker-enforce-network-validation"))
 
 	fmt.Println("\nKubernetes:")
-	fmt.Printf("  kubernetes           = %v [%s]\n", cfg.Kubernetes, getSource("kubernetes"))
-	fmt.Printf("  kubernetes-namespace = %s [%s]\n", cfg.KubernetesNamespace, getSource("kubernetes-namespace"))
-	fmt.Printf("  kubeconfig           = %s [%s]\n", mask("kubeconfig", cfg.Kubeconfig), getSource("kubeconfig"))
+	fmt.Printf("  kubernetes               = %v [%s]\n", cfg.Kubernetes, getSource("kubernetes"))
+	fmt.Printf("  kubernetes-namespace     = %s [%s]\n", cfg.KubernetesNamespace, getSource("kubernetes-namespace"))
+	fmt.Printf("  kubernetes-own-namespace = %v [%s]\n", cfg.KubernetesOwnNamespace, getSource("kubernetes-own-namespace"))
+	fmt.Printf("  kubeconfig               = %s [%s]\n", mask("kubeconfig", cfg.Kubeconfig), getSource("kubeconfig"))
 
 	fmt.Println("\nAuth Daemon:")
 	fmt.Printf("  ad-pre-shared-key           = %s [%s]\n", mask("ad-pre-shared-key", cfg.AuthDaemonKey), getSource("ad-pre-shared-key"))

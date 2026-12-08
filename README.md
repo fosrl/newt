@@ -30,7 +30,7 @@ When Newt receives WireGuard control messages, it will use the information encod
 
 ## Kubernetes Service Annotations
 
-Run Newt with `--kubernetes` (`KUBERNETES_ENABLED=true`) to create Pangolin resources from annotations on Kubernetes Services, the same way Docker labels work. Use `--kubernetes-namespace` (`KUBERNETES_NAMESPACE`) to watch a single namespace instead of all of them, and `--kubeconfig` to run outside the cluster. Newt needs `get`, `list` and `watch` on `services`; see [examples/kubernetes-services.yaml](examples/kubernetes-services.yaml) for RBAC and annotated Services.
+Run Newt with `--kubernetes` (`KUBERNETES_ENABLED=true`) to create Pangolin resources from annotations on Kubernetes Services, the same way Docker labels work. Use `--kubernetes-namespace` (`KUBERNETES_NAMESPACE`) to watch a single namespace instead of all of them, or `--kubernetes-own-namespace` (`KUBERNETES_OWN_NAMESPACE=true`) to watch only the namespace Newt runs in, and `--kubeconfig` to run outside the cluster. Newt needs `get`, `list` and `watch` on `services`; see [examples/kubernetes-services.yaml](examples/kubernetes-services.yaml) for RBAC and annotated Services.
 
 Annotations use the Docker label keys, with array indexes written as dotted numbers because Kubernetes does not allow `[` or `]` in annotation keys. A YAML blueprint snippet in `pangolin.net/blueprint` is also supported.
 

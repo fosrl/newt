@@ -1,6 +1,8 @@
 package k8s
 
 import (
+	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 	"time"
@@ -217,5 +219,52 @@ func TestMonitorReportsServiceChanges(t *testing.T) {
 	got = next()
 	if len(got) != 1 || got[0].Name != "web.apps.svc" {
 		t.Fatalf("expected only web after delete, got %+v", got)
+	}
+}
+
+func TestInClusterNamespace(t *testing.T) {
+	dir := t.TempDir()
+	saFile := filepath.Join(dir, "namespace")
+	if err := os.WriteFile(saFile, []byte("from-sa\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if ns, err := inClusterNamespace("from-env", saFile); err != nil || ns != "from-env" {
+		t.Fatalf("POD_NAMESPACE should win: got %q, %v", ns, err)
+	}
+	if ns, err := inClusterNamespace("", saFile); err != nil || ns != "from-sa" {
+		t.Fatalf("expected ServiceAccount namespace: got %q, %v", ns, err)
+	}
+	if _, err := inClusterNamespace("", filepath.Join(dir, "missing")); err == nil {
+		t.Fatal("expected an error with no POD_NAMESPACE and no ServiceAccount file")
+	}
+}
+
+func TestResolveOwnNamespaceFromKubeconfig(t *testing.T) {
+	kubeconfig := filepath.Join(t.TempDir(), "config")
+	const cfg = `apiVersion: v1
+kind: Config
+clusters:
+- name: c
+  cluster:
+    server: https://127.0.0.1:6443
+users:
+- name: u
+  user:
+    token: x
+contexts:
+- name: ctx
+  context:
+    cluster: c
+    user: u
+    namespace: team-a
+current-context: ctx
+`
+	if err := os.WriteFile(kubeconfig, []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ns, err := resolveOwnNamespace(kubeconfig, false)
+	if err != nil || ns != "team-a" {
+		t.Fatalf("expected context namespace team-a: got %q, %v", ns, err)
 	}
 }

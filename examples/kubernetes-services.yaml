@@ -1,7 +1,9 @@
 # Create Pangolin resources from Kubernetes Service annotations.
 #
 # Run newt with --kubernetes (or KUBERNETES_ENABLED=true). Optionally restrict
-# it to one namespace with --kubernetes-namespace (KUBERNETES_NAMESPACE).
+# it to one namespace with --kubernetes-namespace (KUBERNETES_NAMESPACE), or to
+# the namespace Newt runs in with --kubernetes-own-namespace
+# (KUBERNETES_OWN_NAMESPACE=true).
 #
 # Newt only needs read access to Services.
 apiVersion: v1
