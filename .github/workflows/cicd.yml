@@ -147,7 +147,7 @@ jobs:
   build-amd:
     name: Build image (linux/amd64)
     needs: [pre-run, prepare]
-    if: ${{ needs.pre-run.result == 'success' && ((github.event_name == 'push' && github.actor != 'github-actions[bot]' && needs.prepare.result == 'skipped') || (github.event_name == 'workflow_dispatch' && (needs.prepare.result == 'success' || needs.prepare.result == 'skipped'))) }}
+    if: ${{ !cancelled() && needs.pre-run.result == 'success' && ((github.event_name == 'push' && github.actor != 'github-actions[bot]' && needs.prepare.result == 'skipped') || (github.event_name == 'workflow_dispatch' && (needs.prepare.result == 'success' || needs.prepare.result == 'skipped'))) }}
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 120
     env:
@@ -305,7 +305,7 @@ jobs:
   build-arm:
     name: Build image (linux/arm64)
     needs: [pre-run, prepare]
-    if: ${{ needs.pre-run.result == 'success' && ((github.event_name == 'push' && github.actor != 'github-actions[bot]' && needs.prepare.result == 'skipped') || (github.event_name == 'workflow_dispatch' && (needs.prepare.result == 'success' || needs.prepare.result == 'skipped'))) }}
+    if: ${{ !cancelled() && needs.pre-run.result == 'success' && ((github.event_name == 'push' && github.actor != 'github-actions[bot]' && needs.prepare.result == 'skipped') || (github.event_name == 'workflow_dispatch' && (needs.prepare.result == 'success' || needs.prepare.result == 'skipped'))) }}
     runs-on: [self-hosted, linux, arm64] # NOTE: ensure label exists on runner
     timeout-minutes: 120
     env:
@@ -430,7 +430,7 @@ jobs:
   build-armv7:
     name: Build image (linux/arm/v7)
     needs: [pre-run, prepare]
-    if: ${{ needs.pre-run.result == 'success' && ((github.event_name == 'push' && github.actor != 'github-actions[bot]' && needs.prepare.result == 'skipped') || (github.event_name == 'workflow_dispatch' && (needs.prepare.result == 'success' || needs.prepare.result == 'skipped'))) }}
+    if: ${{ !cancelled() && needs.pre-run.result == 'success' && ((github.event_name == 'push' && github.actor != 'github-actions[bot]' && needs.prepare.result == 'skipped') || (github.event_name == 'workflow_dispatch' && (needs.prepare.result == 'success' || needs.prepare.result == 'skipped'))) }}
     runs-on: [self-hosted, linux, arm64]
     timeout-minutes: 120
     env:
@@ -547,7 +547,7 @@ jobs:
   create-manifest:
     name: Create multi-arch manifests
     needs: [build-amd, build-arm, build-armv7]
-    if: ${{ needs.build-amd.result == 'success' && needs.build-arm.result == 'success' && needs.build-armv7.result == 'success' }}
+    if: ${{ !cancelled() && needs.build-amd.result == 'success' && needs.build-arm.result == 'success' && needs.build-armv7.result == 'success' }}
     runs-on: [self-hosted, linux, x64] # NOTE: ensure label exists on runner
     timeout-minutes: 30
     env:
@@ -636,7 +636,7 @@ jobs:
   sign-and-release:
     name: Sign, attest, and build binaries
     needs: [create-manifest, build-amd]
-    if: ${{ needs.create-manifest.result == 'success' && needs.build-amd.result == 'success' }}
+    if: ${{ !cancelled() && needs.create-manifest.result == 'success' && needs.build-amd.result == 'success' }}
     runs-on: [self-hosted, linux, x64] # NOTE: ensure label exists on runner
     timeout-minutes: 120
     outputs:
@@ -945,7 +945,7 @@ jobs:
   sign-macos:
     name: Sign + notarize macOS binaries
     needs: [sign-and-release]
-    if: ${{ needs.sign-and-release.result == 'success' }}
+    if: ${{ !cancelled() && needs.sign-and-release.result == 'success' }}
     runs-on: macos-latest
     timeout-minutes: 60
     env:
@@ -1050,7 +1050,7 @@ jobs:
   sign-windows:
     name: Sign Windows binary + build/sign MSI
     needs: [build-amd, sign-and-release]
-    if: ${{ needs.sign-and-release.result == 'success' }}
+    if: ${{ !cancelled() && needs.sign-and-release.result == 'success' }}
     runs-on: windows-latest
     timeout-minutes: 60
     defaults:
@@ -1172,7 +1172,7 @@ jobs:
   release:
     name: Create GitHub release (draft)
     needs: [build-amd, sign-and-release, sign-macos, sign-windows]
-    if: ${{ needs.sign-and-release.result == 'success' && needs.sign-macos.result == 'success' && needs.sign-windows.result == 'success' }}
+    if: ${{ !cancelled() && needs.sign-and-release.result == 'success' && needs.sign-macos.result == 'success' && needs.sign-windows.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
