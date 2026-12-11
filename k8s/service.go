@@ -28,6 +28,7 @@ func ServiceToContainer(svc *corev1.Service) (c docker.Container, ok bool) {
 	for _, w := range warnings {
 		logger.Warn("Service %s/%s: %v", svc.Namespace, svc.Name, w)
 	}
+	nameTargets(labels, svc.Namespace+"/"+svc.Name)
 
 	ports := make([]docker.Port, 0, len(svc.Spec.Ports))
 	for _, p := range svc.Spec.Ports {

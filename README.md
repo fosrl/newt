@@ -44,7 +44,7 @@ metadata:
 
 Targets default to `<service>.<namespace>.svc` and the first Service port. Docker and Kubernetes can be enabled together.
 
-Target indexes are local to each Service, and `targets.<property>` without an index means the Service's first target. Several Services can therefore add targets to one resource (for example path-based routes on a shared domain) without coordinating indexes: Newt numbers each resource's targets across all Services, oldest Service first.
+Target indexes are local to each Service, and `targets.<property>` without an index means the Service's first target. Several Services can therefore add targets to one resource (for example path-based routes on a shared domain) without coordinating indexes: Newt numbers each resource's targets across all Services, oldest Service first. Each target is named `<namespace>/<service>` for the Service's first target and `<namespace>/<service>/<index>` for the others, unless it sets `targets.name`, so Pangolin keeps the other targets in place when a Service is added or removed.
 
 ## Build
 

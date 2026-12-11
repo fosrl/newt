@@ -154,6 +154,37 @@ func isIndex(s string) bool {
 // targetLabel matches pangolin.<section>.<resource>.targets[<index>]<rest>.
 var targetLabel = regexp.MustCompile(`^(pangolin\.[^.]+\.[^.]+\.targets)\[(\d+)\](.*)$`)
 
+// nameTargets gives every target without a name a default one: base
+// (<namespace>/<service>) for the Service's first target and base/<index> for
+// the others. Pangolin matches named targets by name rather than position, so
+// a Service coming or going leaves the other targets alone. Indexes here are
+// still local to the Service, and a target's name does not depend on how many
+// other targets the Service has, so adding a second target to a Service does
+// not rename its first.
+func nameTargets(labels map[string]string, base string) {
+	named := make(map[string]bool) // targets[<index>] label prefix -> seen
+	for key := range labels {
+		m := targetLabel.FindStringSubmatch(key)
+		if m == nil {
+			continue
+		}
+		prefix := m[1] + "[" + m[2] + "]"
+		if named[prefix] {
+			continue
+		}
+		named[prefix] = true
+		nameKey := prefix + ".name"
+		if _, ok := labels[nameKey]; ok {
+			continue
+		}
+		if idx, err := strconv.Atoi(m[2]); err == nil && idx == 0 {
+			labels[nameKey] = base
+		} else {
+			labels[nameKey] = base + "/" + m[2]
+		}
+	}
+}
+
 // renumberTargets makes target indexes local to each Service. Every
 // resource's targets get consecutive indexes across all Services, in list
 // order, so several Services can each add targets to a shared resource
