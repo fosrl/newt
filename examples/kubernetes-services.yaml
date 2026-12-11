@@ -42,7 +42,9 @@ subjects:
 # are long enough to exceed the 63 character annotation name limit.
 #
 # The target hostname defaults to <service>.<namespace>.svc and the port to the
-# first Service port.
+# first Service port. Target indexes are local to the Service, and
+# targets.<property> without an index is the Service's first target, so other
+# Services can add their own targets to this resource (see "web-api" below).
 apiVersion: v1
 kind: Service
 metadata:
@@ -58,6 +60,22 @@ spec:
     app: web
   ports:
     - port: 8080
+---
+# Adds a second target to the "web" resource defined on the Service above.
+apiVersion: v1
+kind: Service
+metadata:
+  name: web-api
+  namespace: apps
+  annotations:
+    pangolin.public-resources.web.targets.method: http
+    pangolin.public-resources.web.targets.path: /api
+    pangolin.public-resources.web.targets.path-match: prefix
+spec:
+  selector:
+    app: web-api
+  ports:
+    - port: 8000
 ---
 # Option 2: a YAML blueprint snippet, using the same structure as a blueprint
 # file. Individual annotations override values from the snippet.

@@ -2,12 +2,14 @@ package k8s
 
 import (
 	"fmt"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/fosrl/newt/docker"
 	"github.com/fosrl/newt/internal/blueprintenv"
 )
 
@@ -55,7 +57,8 @@ func HasPangolinAnnotations(annotations map[string]string) bool {
 //   - Individual annotations, either pangolin.<section>.<key>.<path> or
 //     pangolin.net/<section>.<key>.<path>. Kubernetes does not allow '[' or ']'
 //     in annotation keys, so array indexes are written as dotted numbers
-//     (targets.0.port) and rewritten to targets[0].port here.
+//     (targets.0.port) and rewritten to targets[0].port here. A target
+//     property without an index (targets.port) is the Service's first target.
 //   - A pangolin.net/blueprint annotation containing a YAML snippet with the
 //     same structure as a blueprint file.
 //
@@ -121,6 +124,10 @@ func normalizeKey(rest string) (string, error) {
 		return "", fmt.Errorf("property name cannot be a number")
 	}
 	out := []string{segments[0], segments[1], segments[2]}
+	// targets.<property> without an index is the Service's own target.
+	if segments[2] == "targets" && len(segments) > 3 && !isIndex(segments[3]) {
+		out[2] += "[0]"
+	}
 	for _, seg := range segments[3:] {
 		if isIndex(seg) {
 			out[len(out)-1] += "[" + seg + "]"
@@ -142,6 +149,56 @@ func isIndex(s string) bool {
 		}
 	}
 	return true
+}
+
+// targetLabel matches pangolin.<section>.<resource>.targets[<index>]<rest>.
+var targetLabel = regexp.MustCompile(`^(pangolin\.[^.]+\.[^.]+\.targets)\[(\d+)\](.*)$`)
+
+// renumberTargets makes target indexes local to each Service. Every
+// resource's targets get consecutive indexes across all Services, in list
+// order, so several Services can each add targets to a shared resource
+// without coordinating indexes. A Service that is not deployed leaves no gap,
+// which matters because the server rejects a resource with an empty target.
+func renumberTargets(containers []docker.Container) {
+	next := make(map[string]int) // targets label prefix -> next free index
+	for i := range containers {
+		labels := containers[i].Labels
+
+		used := make(map[string][]int) // targets label prefix -> local indexes
+		for key := range labels {
+			if m := targetLabel.FindStringSubmatch(key); m != nil {
+				if idx, err := strconv.Atoi(m[2]); err == nil {
+					used[m[1]] = append(used[m[1]], idx)
+				}
+			}
+		}
+		if len(used) == 0 {
+			continue
+		}
+
+		remap := make(map[string]map[int]int, len(used))
+		for prefix, idxs := range used {
+			sort.Ints(idxs)
+			remap[prefix] = make(map[int]int)
+			for _, idx := range idxs {
+				if _, ok := remap[prefix][idx]; !ok {
+					remap[prefix][idx] = next[prefix]
+					next[prefix]++
+				}
+			}
+		}
+
+		renumbered := make(map[string]string, len(labels))
+		for key, value := range labels {
+			if m := targetLabel.FindStringSubmatch(key); m != nil {
+				if idx, err := strconv.Atoi(m[2]); err == nil {
+					key = m[1] + "[" + strconv.Itoa(remap[m[1]][idx]) + "]" + m[3]
+				}
+			}
+			renumbered[key] = value
+		}
+		containers[i].Labels = renumbered
+	}
 }
 
 // blueprintToLabels flattens a YAML blueprint snippet into labels.
