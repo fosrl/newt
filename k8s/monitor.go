@@ -224,8 +224,16 @@ func servicesToContainers(svcs []*corev1.Service) []docker.Container {
 			containers = append(containers, c)
 		}
 	}
-	// Stable ordering so identical state yields an identical payload.
-	sort.Slice(containers, func(i, j int) bool { return containers[i].Name < containers[j].Name })
+	// Oldest first, so a newly deployed Service appends its targets after the
+	// existing ones instead of shifting them (the server matches targets to
+	// its stored rows by position). Name breaks ties for a stable payload.
+	sort.Slice(containers, func(i, j int) bool {
+		if containers[i].Created != containers[j].Created {
+			return containers[i].Created < containers[j].Created
+		}
+		return containers[i].Name < containers[j].Name
+	})
+	renumberTargets(containers)
 	return containers
 }
 

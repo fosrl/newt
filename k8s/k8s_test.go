@@ -42,6 +42,25 @@ func TestAnnotationsToLabels_Dotted(t *testing.T) {
 	}
 }
 
+func TestAnnotationsToLabels_UnindexedTarget(t *testing.T) {
+	labels, warnings := AnnotationsToLabels(map[string]string{
+		"pangolin.net/public-resources.web.targets.method":           "http",
+		"pangolin.net/public-resources.web.targets.healthcheck.path": "/health",
+		"pangolin.net/public-resources.web.targets.1.path":           "/second",
+	})
+	if len(warnings) != 0 {
+		t.Fatalf("unexpected warnings: %v", warnings)
+	}
+	want := map[string]string{
+		"pangolin.public-resources.web.targets[0].method":           "http",
+		"pangolin.public-resources.web.targets[0].healthcheck.path": "/health",
+		"pangolin.public-resources.web.targets[1].path":             "/second",
+	}
+	if !reflect.DeepEqual(labels, want) {
+		t.Fatalf("got %v\nwant %v", labels, want)
+	}
+}
+
 func TestAnnotationsToLabels_Blueprint(t *testing.T) {
 	labels, warnings := AnnotationsToLabels(map[string]string{
 		"pangolin.net/blueprint": `
@@ -168,6 +187,63 @@ func TestServiceToContainer(t *testing.T) {
 	deleting.DeletionTimestamp = &now
 	if _, ok := ServiceToContainer(deleting); ok {
 		t.Fatal("service being deleted must be skipped")
+	}
+}
+
+func TestServicesToContainers_SharedResourceTargets(t *testing.T) {
+	created := func(svc *corev1.Service, sec int64) *corev1.Service {
+		svc.CreationTimestamp = metav1.Unix(sec, 0)
+		return svc
+	}
+	containers := servicesToContainers([]*corev1.Service{
+		// Listed out of creation order: billing is the newest.
+		created(testService("billing", "apps", map[string]string{
+			"pangolin.net/public-resources.main.targets.path":  "/billing",
+			"pangolin.net/public-resources.main.targets.name":  "billing",
+			"pangolin.net/public-resources.other.targets.path": "/",
+		}, 80), 300),
+		created(testService("api", "apps", map[string]string{
+			"pangolin.net/public-resources.main.name":         "Main",
+			"pangolin.net/public-resources.main.targets.path": "/api",
+		}, 80), 100),
+		// A gap in a Service's own indexes is closed.
+		created(testService("admin", "apps", map[string]string{
+			"pangolin.net/blueprint": `
+public-resources:
+  main:
+    targets:
+      - path: /admin
+`,
+			"pangolin.net/public-resources.main.targets.3.path": "/admin-api",
+		}, 80), 200),
+	})
+
+	var names []string
+	got := map[string]string{}
+	for _, c := range containers {
+		names = append(names, c.Name)
+		for k, v := range c.Labels {
+			got[k] = v
+		}
+	}
+	if want := []string{"api.apps.svc", "admin.apps.svc", "billing.apps.svc"}; !reflect.DeepEqual(names, want) {
+		t.Fatalf("order: got %v, want %v", names, want)
+	}
+	want := map[string]string{
+		"pangolin.public-resources.main.name":             "Main",
+		"pangolin.public-resources.main.targets[0].path":  "/api",
+		"pangolin.public-resources.main.targets[0].name":  "apps/api",
+		"pangolin.public-resources.main.targets[1].path":  "/admin",
+		"pangolin.public-resources.main.targets[1].name":  "apps/admin",
+		"pangolin.public-resources.main.targets[2].path":  "/admin-api",
+		"pangolin.public-resources.main.targets[2].name":  "apps/admin/3",
+		"pangolin.public-resources.main.targets[3].path":  "/billing",
+		"pangolin.public-resources.main.targets[3].name":  "billing",
+		"pangolin.public-resources.other.targets[0].path": "/",
+		"pangolin.public-resources.other.targets[0].name": "apps/billing",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %v\nwant %v", got, want)
 	}
 }
 
