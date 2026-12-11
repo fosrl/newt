@@ -154,32 +154,33 @@ func isIndex(s string) bool {
 // targetLabel matches pangolin.<section>.<resource>.targets[<index>]<rest>.
 var targetLabel = regexp.MustCompile(`^(pangolin\.[^.]+\.[^.]+\.targets)\[(\d+)\](.*)$`)
 
-// nameTargets gives every target without a name a default one, base
-// (<namespace>/<service>) or base/<index> when the Service has several
-// targets for the resource. Pangolin matches named targets by name rather
-// than position, so a Service coming or going leaves the other targets alone.
-// Indexes here are still local to the Service, so the names stay stable.
+// nameTargets gives every target without a name a default one: base
+// (<namespace>/<service>) for the Service's first target and base/<index> for
+// the others. Pangolin matches named targets by name rather than position, so
+// a Service coming or going leaves the other targets alone. Indexes here are
+// still local to the Service, and a target's name does not depend on how many
+// other targets the Service has, so adding a second target to a Service does
+// not rename its first.
 func nameTargets(labels map[string]string, base string) {
-	indexes := make(map[string]map[string]bool) // targets label prefix -> indexes
+	named := make(map[string]bool) // targets[<index>] label prefix -> seen
 	for key := range labels {
-		if m := targetLabel.FindStringSubmatch(key); m != nil {
-			if indexes[m[1]] == nil {
-				indexes[m[1]] = make(map[string]bool)
-			}
-			indexes[m[1]][m[2]] = true
+		m := targetLabel.FindStringSubmatch(key)
+		if m == nil {
+			continue
 		}
-	}
-	for prefix, idxs := range indexes {
-		for idx := range idxs {
-			key := prefix + "[" + idx + "].name"
-			if _, ok := labels[key]; ok {
-				continue
-			}
-			if len(idxs) == 1 {
-				labels[key] = base
-			} else {
-				labels[key] = base + "/" + idx
-			}
+		prefix := m[1] + "[" + m[2] + "]"
+		if named[prefix] {
+			continue
+		}
+		named[prefix] = true
+		nameKey := prefix + ".name"
+		if _, ok := labels[nameKey]; ok {
+			continue
+		}
+		if idx, err := strconv.Atoi(m[2]); err == nil && idx == 0 {
+			labels[nameKey] = base
+		} else {
+			labels[nameKey] = base + "/" + m[2]
 		}
 	}
 }

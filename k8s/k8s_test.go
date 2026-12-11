@@ -234,7 +234,7 @@ public-resources:
 		"pangolin.public-resources.main.targets[0].path":  "/api",
 		"pangolin.public-resources.main.targets[0].name":  "apps/api",
 		"pangolin.public-resources.main.targets[1].path":  "/admin",
-		"pangolin.public-resources.main.targets[1].name":  "apps/admin/0",
+		"pangolin.public-resources.main.targets[1].name":  "apps/admin",
 		"pangolin.public-resources.main.targets[2].path":  "/admin-api",
 		"pangolin.public-resources.main.targets[2].name":  "apps/admin/3",
 		"pangolin.public-resources.main.targets[3].path":  "/billing",
