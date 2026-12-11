@@ -199,6 +199,7 @@ func TestServicesToContainers_SharedResourceTargets(t *testing.T) {
 		// Listed out of creation order: billing is the newest.
 		created(testService("billing", "apps", map[string]string{
 			"pangolin.net/public-resources.main.targets.path":  "/billing",
+			"pangolin.net/public-resources.main.targets.name":  "billing",
 			"pangolin.net/public-resources.other.targets.path": "/",
 		}, 80), 300),
 		created(testService("api", "apps", map[string]string{
@@ -231,10 +232,15 @@ public-resources:
 	want := map[string]string{
 		"pangolin.public-resources.main.name":             "Main",
 		"pangolin.public-resources.main.targets[0].path":  "/api",
+		"pangolin.public-resources.main.targets[0].name":  "apps/api",
 		"pangolin.public-resources.main.targets[1].path":  "/admin",
+		"pangolin.public-resources.main.targets[1].name":  "apps/admin/0",
 		"pangolin.public-resources.main.targets[2].path":  "/admin-api",
+		"pangolin.public-resources.main.targets[2].name":  "apps/admin/3",
 		"pangolin.public-resources.main.targets[3].path":  "/billing",
+		"pangolin.public-resources.main.targets[3].name":  "billing",
 		"pangolin.public-resources.other.targets[0].path": "/",
+		"pangolin.public-resources.other.targets[0].name": "apps/billing",
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %v\nwant %v", got, want)
