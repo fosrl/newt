@@ -36,7 +36,7 @@
             go = pkgs.go_1_26;
             src = pkgs.nix-gitignore.gitignoreSource [ ] ./.;
 
-            vendorHash = "sha256-6102OzGYL3esWPLTwh5ZRpJuskFxeeXqVxa1hLL7+oU=";
+            vendorHash = "sha256-c40pdOWANuB2MasKjmBtxDy8hapAhyjByInT38J4eIM=";
 
             nativeInstallCheckInputs = [ pkgs.versionCheckHook ];
 
