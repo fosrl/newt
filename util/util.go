@@ -235,31 +235,32 @@ func FindAvailableUDPPort(minPort, maxPort uint16) (uint16, error) {
 	return 0, fmt.Errorf("no available consecutive UDP ports found in range %d-%d", minPort, maxPort)
 }
 
-func FixKey(key string) string {
-	// Remove any whitespace
-	key = strings.TrimSpace(key)
-
-	// Decode from base64
-	decoded, err := base64.StdEncoding.DecodeString(key)
+// FixKey converts a base64 WireGuard key to the hex form used by the UAPI.
+// It returns an error if the key is not valid base64 or not 32 bytes long.
+func FixKey(key string) (string, error) {
+	decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(key))
 	if err != nil {
-		logger.Fatal("Error decoding base64: %v", err)
+		return "", fmt.Errorf("decode base64 key: %w", err)
 	}
-
-	// Convert to hex
-	return hex.EncodeToString(decoded)
+	if len(decoded) != wgKeyLen {
+		return "", fmt.Errorf("invalid key length: got %d bytes, want %d", len(decoded), wgKeyLen)
+	}
+	return hex.EncodeToString(decoded), nil
 }
 
-// this is the opposite of FixKey
-func UnfixKey(hexKey string) string {
-	// Decode from hex
+// UnfixKey is the opposite of FixKey: it converts a hex UAPI key to base64.
+func UnfixKey(hexKey string) (string, error) {
 	decoded, err := hex.DecodeString(hexKey)
 	if err != nil {
-		logger.Fatal("Error decoding hex: %v", err)
+		return "", fmt.Errorf("decode hex key: %w", err)
 	}
-
-	// Convert to base64
-	return base64.StdEncoding.EncodeToString(decoded)
+	if len(decoded) != wgKeyLen {
+		return "", fmt.Errorf("invalid key length: got %d bytes, want %d", len(decoded), wgKeyLen)
+	}
+	return base64.StdEncoding.EncodeToString(decoded), nil
 }
+
+const wgKeyLen = 32
 
 func MapToWireGuardLogLevel(level logger.LogLevel) int {
 	switch level {
