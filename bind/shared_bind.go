@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/fosrl/newt/logger"
+	"github.com/fosrl/newt/nat64"
 	"golang.org/x/net/ipv4"
 	"golang.org/x/net/ipv6"
 	wgConn "golang.zx2c4.com/wireguard/conn"
@@ -457,7 +458,40 @@ func (b *SharedBind) WriteToUDP(data []byte, addr *net.UDPAddr) (int, error) {
 		return 0, net.ErrClosed
 	}
 
+	if addr == nil {
+		return conn.WriteToUDP(data, addr)
+	}
+	if ap := addr.AddrPort(); ap.IsValid() {
+		if dst := physicalDest(conn, ap); dst != ap {
+			return conn.WriteToUDP(data, net.UDPAddrFromAddrPort(dst))
+		}
+	}
 	return conn.WriteToUDP(data, addr)
+}
+
+// physicalDest returns where a packet for ap must go on the physical socket:
+// on an IPv6-only network with a NAT64 prefix (see package nat64), IPv4
+// destinations are rewritten to their synthesized IPv6 address, since the
+// socket has no IPv4 route there. An IPv4-only socket is left alone.
+func physicalDest(conn *net.UDPConn, ap netip.AddrPort) netip.AddrPort {
+	if !nat64.Current().IsValid() {
+		return ap
+	}
+	if la, ok := conn.LocalAddr().(*net.UDPAddr); ok && la.IP.To4() != nil {
+		return ap
+	}
+	return nat64.SynthesizeAddrPort(ap)
+}
+
+// peerAddrPort normalizes the source of a received packet to the form
+// endpoints are stored in: IPv4-mapped addresses are unmapped, and NAT64
+// synthesized addresses are mapped back to the IPv4 address they stand for.
+func peerAddrPort(addr *net.UDPAddr) netip.AddrPort {
+	addrPort := addr.AddrPort()
+	if addrPort.Addr().Is4In6() {
+		addrPort = netip.AddrPortFrom(addrPort.Addr().Unmap(), addrPort.Port())
+	}
+	return nat64.UnsynthesizeAddrPort(addrPort)
 }
 
 // Close implements the WireGuard Bind interface.
@@ -698,12 +732,8 @@ func (b *SharedBind) receiveIPv4Batch(pc *ipv4.PacketConn, bufs [][]byte, sizes 
 
 		if b.ipv4Msgs[i].Addr != nil {
 			if udpAddr, ok := b.ipv4Msgs[i].Addr.(*net.UDPAddr); ok {
-				addrPort := udpAddr.AddrPort()
-				// Unmap IPv4-in-IPv6 addresses to ensure consistency with parsed endpoints
-				if addrPort.Addr().Is4In6() {
-					addrPort = netip.AddrPortFrom(addrPort.Addr().Unmap(), addrPort.Port())
-				}
-				eps[writeIdx] = &wgConn.StdNetEndpoint{AddrPort: addrPort}
+				// Unmap IPv4-in-IPv6 (and NAT64) addresses to ensure consistency with parsed endpoints
+				eps[writeIdx] = &wgConn.StdNetEndpoint{AddrPort: peerAddrPort(udpAddr)}
 			}
 		}
 		writeIdx++
@@ -730,12 +760,8 @@ func (b *SharedBind) receiveIPv4Simple(conn *net.UDPConn, bufs [][]byte, sizes [
 
 		sizes[0] = n
 		if addr != nil {
-			addrPort := addr.AddrPort()
-			// Unmap IPv4-in-IPv6 addresses to ensure consistency with parsed endpoints
-			if addrPort.Addr().Is4In6() {
-				addrPort = netip.AddrPortFrom(addrPort.Addr().Unmap(), addrPort.Port())
-			}
-			eps[0] = &wgConn.StdNetEndpoint{AddrPort: addrPort}
+			// Unmap IPv4-in-IPv6 (and NAT64) addresses to ensure consistency with parsed endpoints
+			eps[0] = &wgConn.StdNetEndpoint{AddrPort: peerAddrPort(addr)}
 		}
 
 		return 1, nil
@@ -795,12 +821,7 @@ func (b *SharedBind) handleMagicPacket(data []byte, addr *net.UDPAddr) bool {
 		callbackPtr := b.magicResponseCallback.Load()
 		if callbackPtr != nil {
 			callback := *callbackPtr
-			addrPort := addr.AddrPort()
-			// Unmap IPv4-in-IPv6 addresses to ensure consistency
-			if addrPort.Addr().Is4In6() {
-				addrPort = netip.AddrPortFrom(addrPort.Addr().Unmap(), addrPort.Port())
-			}
-			callback(addrPort, echoData)
+			callback(peerAddrPort(addr), echoData)
 		} else {
 			logger.Debug("Magic response received but no callback registered")
 		}
@@ -878,7 +899,7 @@ func (b *SharedBind) Send(bufs [][]byte, ep wgConn.Endpoint) error {
 		return net.ErrClosed
 	}
 
-	destAddr := net.UDPAddrFromAddrPort(destAddrPort)
+	destAddr := net.UDPAddrFromAddrPort(physicalDest(conn, destAddrPort))
 
 	// Send all buffers to the destination
 	for _, buf := range bufs {
