@@ -249,6 +249,54 @@ func FixKey(key string) string {
 	return hex.EncodeToString(decoded)
 }
 
+// PresharedKeyHex converts an optional base64 WireGuard preshared key to the hex
+// form the UAPI expects. An empty key yields the all-zero key, which WireGuard
+// treats as "no preshared key", so the result can always be written as
+// preshared_key=<hex> to set or clear the key. Unlike FixKey it returns an
+// error instead of exiting, since the key arrives from the server at runtime.
+func PresharedKeyHex(key string) (string, error) {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return strings.Repeat("0", 64), nil
+	}
+
+	decoded, err := base64.StdEncoding.DecodeString(key)
+	if err != nil {
+		return "", fmt.Errorf("invalid preshared key: %w", err)
+	}
+	if len(decoded) != 32 {
+		return "", fmt.Errorf("invalid preshared key: got %d bytes, want 32", len(decoded))
+	}
+
+	return hex.EncodeToString(decoded), nil
+}
+
+// RedactSecrets returns a copy of decoded message data (maps, slices and
+// scalars, as encoding/json produces them) with every presharedKey value
+// replaced, so the data can be written to the debug log.
+func RedactSecrets(data interface{}) interface{} {
+	switch v := data.(type) {
+	case map[string]interface{}:
+		out := make(map[string]interface{}, len(v))
+		for key, value := range v {
+			if key == "presharedKey" {
+				out[key] = "<redacted>"
+			} else {
+				out[key] = RedactSecrets(value)
+			}
+		}
+		return out
+	case []interface{}:
+		out := make([]interface{}, len(v))
+		for i, value := range v {
+			out[i] = RedactSecrets(value)
+		}
+		return out
+	default:
+		return data
+	}
+}
+
 // this is the opposite of FixKey
 func UnfixKey(hexKey string) string {
 	// Decode from hex

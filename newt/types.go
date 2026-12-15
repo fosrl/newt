@@ -26,6 +26,10 @@ type WgData struct {
 	BrowserGatewayTargets []BrowserGatewayTarget `json:"browserGatewayTargets"`
 	RemoteExitNodeSubnets []string               `json:"remoteExitNodeSubnets"`
 	ChainId               string                 `json:"chainId"`
+	// PresharedKey is an optional WireGuard preshared key (base64) for the
+	// tunnel to the exit node. The exit node is configured with the same key.
+	// Empty means no preshared key.
+	PresharedKey string `json:"presharedKey,omitempty"`
 }
 
 type TargetsByType struct {
