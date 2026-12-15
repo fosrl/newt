@@ -83,6 +83,9 @@ type Peer struct {
 	PublicKey  string   `json:"publicKey"`
 	AllowedIPs []string `json:"allowedIps"`
 	Endpoint   string   `json:"endpoint"`
+	// PresharedKey is an optional WireGuard preshared key (base64) shared with
+	// this client. Empty means no preshared key.
+	PresharedKey string `json:"presharedKey,omitempty"`
 }
 
 type PeerBandwidth struct {
@@ -571,7 +574,7 @@ func (s *WireGuardService) LoadRemoteConfig() error {
 func (s *WireGuardService) handleConfig(msg websocket.WSMessage) {
 	var config WgConfig
 
-	logger.Debug("Received message: %v", msg)
+	logger.Debug("Received message: %s %v", msg.Type, util.RedactSecrets(msg.Data))
 	logger.Debug("Received WireGuard clients configuration from remote server")
 
 	jsonData, err := json.Marshal(msg.Data)
@@ -781,14 +784,11 @@ func (s *WireGuardService) syncPeers(desiredPeers []Peer) error {
 		return fmt.Errorf("failed to get current device config: %v", err)
 	}
 
-	// Parse current peer public keys
-	lines := strings.Split(currentConfig, "\n")
+	// Parse current peer public keys and their preshared keys
+	currentPresharedKeys := parsePeerPresharedKeys(currentConfig)
 	currentPeerKeys := make(map[string]bool)
-	for _, line := range lines {
-		if strings.HasPrefix(line, "public_key=") {
-			pubKey := strings.TrimPrefix(line, "public_key=")
-			currentPeerKeys[pubKey] = true
-		}
+	for pubKey := range currentPresharedKeys {
+		currentPeerKeys[pubKey] = true
 	}
 
 	// Build a map of desired peers by their public key (normalized)
@@ -825,10 +825,46 @@ func (s *WireGuardService) syncPeers(desiredPeers []Peer) error {
 			} else {
 				logger.Info("Added peer %s during sync", peer.PublicKey)
 			}
+			continue
+		}
+
+		// The peer already exists: bring its preshared key in line with the
+		// desired state, so a key that was added, changed or removed is not
+		// left stale.
+		presharedKey, err := util.PresharedKeyHex(peer.PresharedKey)
+		if err != nil {
+			logger.Warn("Invalid preshared key for peer %s during sync: %v", peer.PublicKey, err)
+			continue
+		}
+		if currentPresharedKeys[normalizedKey] != presharedKey {
+			updateConfig := fmt.Sprintf("public_key=%s\nupdate_only=true\npreshared_key=%s", normalizedKey, presharedKey)
+			if err := s.device.IpcSet(updateConfig); err != nil {
+				logger.Warn("Failed to update preshared key for peer %s during sync: %v", peer.PublicKey, err)
+			} else {
+				logger.Info("Updated preshared key for peer %s during sync", peer.PublicKey)
+			}
 		}
 	}
 
 	return nil
+}
+
+// parsePeerPresharedKeys reads a UAPI device dump and returns each peer's
+// preshared key (hex), keyed by the peer's public key (hex). A peer without a
+// preshared key maps to the all-zero key.
+func parsePeerPresharedKeys(uapiConfig string) map[string]string {
+	noKey := strings.Repeat("0", 64)
+	keys := make(map[string]string)
+	current := ""
+	for _, line := range strings.Split(uapiConfig, "\n") {
+		if pubKey, ok := strings.CutPrefix(line, "public_key="); ok {
+			current = pubKey
+			keys[current] = noKey
+		} else if psk, ok := strings.CutPrefix(line, "preshared_key="); ok && current != "" {
+			keys[current] = psk
+		}
+	}
+	return keys
 }
 
 // syncTargets synchronizes the current targets with the desired state.
@@ -1188,8 +1224,15 @@ func (s *WireGuardService) addPeerToDevice(peer Peer) error {
 		return fmt.Errorf("failed to parse public key: %v", err)
 	}
 
+	// Always write the preshared key, so that re-adding a peer without one
+	// clears a key left over from an earlier add.
+	presharedKey, err := util.PresharedKeyHex(peer.PresharedKey)
+	if err != nil {
+		return err
+	}
+
 	// Build IPC configuration string for the peer
-	config := fmt.Sprintf("public_key=%s", util.FixKey(pubKey.String()))
+	config := fmt.Sprintf("public_key=%s\npreshared_key=%s", util.FixKey(pubKey.String()), presharedKey)
 
 	// Add allowed IPs
 	for _, allowedIP := range peer.AllowedIPs {
@@ -1214,7 +1257,7 @@ func (s *WireGuardService) addPeerToDevice(peer Peer) error {
 }
 
 func (s *WireGuardService) handleAddPeer(msg websocket.WSMessage) {
-	logger.Debug("Received message: %v", msg.Data)
+	logger.Debug("Received message: %v", util.RedactSecrets(msg.Data))
 	var peer Peer
 
 	jsonData, err := json.Marshal(msg.Data)
@@ -1292,12 +1335,13 @@ func (s *WireGuardService) removePeer(publicKey string) error {
 }
 
 func (s *WireGuardService) handleUpdatePeer(msg websocket.WSMessage) {
-	logger.Debug("Received message: %v", msg.Data)
+	logger.Debug("Received message: %v", util.RedactSecrets(msg.Data))
 	// Define a struct to match the incoming message structure with optional fields
 	type UpdatePeerRequest struct {
-		PublicKey  string   `json:"publicKey"`
-		AllowedIPs []string `json:"allowedIps,omitempty"`
-		Endpoint   string   `json:"endpoint,omitempty"`
+		PublicKey    string   `json:"publicKey"`
+		AllowedIPs   []string `json:"allowedIps,omitempty"`
+		Endpoint     string   `json:"endpoint,omitempty"`
+		PresharedKey string   `json:"presharedKey,omitempty"`
 	}
 
 	jsonData, err := json.Marshal(msg.Data)
@@ -1338,13 +1382,27 @@ func (s *WireGuardService) handleUpdatePeer(msg websocket.WSMessage) {
 		logger.Info("Updating AllowedIPs for peer %s", request.PublicKey)
 	}
 
-	// Handle Endpoint field special case
+	// Handle Endpoint and PresharedKey field special cases: an absent field
+	// leaves the value alone, a present but empty one removes it.
 	endpointSpecified := false
+	presharedKeySpecified := false
 	for key := range msg.Data.(map[string]interface{}) {
-		if key == "endpoint" {
+		switch key {
+		case "endpoint":
 			endpointSpecified = true
-			break
+		case "presharedKey":
+			presharedKeySpecified = true
 		}
+	}
+
+	if presharedKeySpecified {
+		presharedKey, err := util.PresharedKeyHex(request.PresharedKey)
+		if err != nil {
+			logger.Info("Failed to parse preshared key: %v", err)
+			return
+		}
+		config += fmt.Sprintf("\npreshared_key=%s", presharedKey)
+		logger.Info("Updating preshared key for peer %s", request.PublicKey)
 	}
 
 	if endpointSpecified {

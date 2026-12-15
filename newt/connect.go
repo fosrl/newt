@@ -63,7 +63,7 @@ func (n *Newt) handleConnect(ctx context.Context, msg websocket.WSMessage) {
 		n.connected = false
 	}
 
-	logger.Debug("Received registration message data: %+v", msg.Data)
+	logger.Debug("Received registration message data: %+v", util.RedactSecrets(msg.Data))
 
 	jsonData, err := json.Marshal(msg.Data)
 	if err != nil {
@@ -85,7 +85,7 @@ func (n *Newt) handleConnect(ctx context.Context, msg websocket.WSMessage) {
 	}
 	n.wgData = wgData
 
-	logger.Debug(fmtReceivedMsg, msg)
+	logger.Debug("Received: %s %+v", msg.Type, util.RedactSecrets(msg.Data))
 
 	if n.config.UseNativeMainInterface {
 		mainIfName := n.config.NativeMainInterfaceName
@@ -157,6 +157,16 @@ public_key=%s
 allowed_ip=%s/32
 endpoint=%s
 persistent_keepalive_interval=5`, util.FixKey(n.privateKey.String()), util.FixKey(n.wgData.PublicKey), n.wgData.ServerIP, resolvedEndpoint)
+
+	if n.wgData.PresharedKey != "" {
+		presharedKey, pskErr := util.PresharedKeyHex(n.wgData.PresharedKey)
+		if pskErr != nil {
+			logger.Error("Failed to parse preshared key: %v", pskErr)
+			regResult = "failure"
+			return
+		}
+		wgConfig += "\npreshared_key=" + presharedKey
+	}
 
 	if err = n.dev.IpcSet(wgConfig); err != nil {
 		logger.Error("Failed to configure WireGuard device: %v", err)
