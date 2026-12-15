@@ -364,6 +364,7 @@ func TestApplyWgDataReplacesPreviousPayload(t *testing.T) {
 	}}
 
 	payload := []byte(`{
+		"publicKey": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
 		"healthCheckTargets": [
 			{"id": 1, "hcPath": "/manifest.json", "hcStatus": null},
 			{"id": 2, "hcPath": "/api/mcp", "hcStatus": 401}
@@ -393,7 +394,7 @@ func TestApplyWgDataClearsStaleFields(t *testing.T) {
 		HealthCheckTargets:    []healthcheck.Config{{ID: 1, Status: 200}},
 	}}
 
-	if err := n.applyWgData([]byte(`{"tunnelIP": "10.0.0.3"}`)); err != nil {
+	if err := n.applyWgData([]byte(`{"publicKey": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", "tunnelIP": "10.0.0.3"}`)); err != nil {
 		t.Fatalf("applyWgData returned error: %v", err)
 	}
 

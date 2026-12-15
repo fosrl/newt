@@ -25,12 +25,36 @@ import (
 	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 )
 
-func (n *Newt) applyWgData(jsonData []byte) error {
+// decodeWgData decodes a newt/wg/connect payload and parses the server's key
+// from it, so the stored data and the typed key always come from one place.
+func decodeWgData(jsonData []byte) (WgData, wgtypes.Key, error) {
+	// Unmarshal into a fresh WgData rather than the persistent n.wgData. Decoding a
+	// JSON array into an existing slice merges element-by-element by position, and a
+	// JSON null is a no-op for non-pointer fields, so reusing n.wgData lets a target
+	// inherit a stale expected status code (hcStatus) from the previous connection
+	// when the health-check rows arrive in a different order on reconnect.
 	var wgData WgData
 	if err := json.Unmarshal(jsonData, &wgData); err != nil {
+		return WgData{}, wgtypes.Key{}, fmt.Errorf("error unmarshaling target data: %w", err)
+	}
+
+	// Parse the server's key once, as it comes in, so the typed key converts
+	// without error everywhere it is used later. FixKey trimmed spaces
+	// before decoding, so trim here too.
+	serverKey, err := wgtypes.ParseKey(strings.TrimSpace(wgData.PublicKey))
+	if err != nil {
+		return WgData{}, wgtypes.Key{}, fmt.Errorf("invalid server public key: %w", err)
+	}
+	return wgData, serverKey, nil
+}
+
+func (n *Newt) applyWgData(jsonData []byte) error {
+	wgData, serverKey, err := decodeWgData(jsonData)
+	if err != nil {
 		return err
 	}
 	n.wgData = wgData
+	n.serverKey = serverKey
 	return nil
 }
 
@@ -47,11 +71,32 @@ func (n *Newt) handleConnect(ctx context.Context, msg websocket.WSMessage) {
 	if jsonBytes, err := json.Marshal(msg.Data); err == nil {
 		_ = json.Unmarshal(jsonBytes, &chainData)
 	}
+	if chainData.ChainId != "" && chainData.ChainId != n.pendingRegisterChainId {
+		logger.Debug("Discarding duplicate/stale newt/wg/connect (chainId=%s, expected=%s)", chainData.ChainId, n.pendingRegisterChainId)
+		return
+	}
+
+	logger.Debug("Received registration message data: %+v", msg.Data)
+
+	jsonData, err := json.Marshal(msg.Data)
+	if err != nil {
+		logger.Info(fmtErrMarshaling, err)
+		regResult = "failure"
+		return
+	}
+
+	// Check the registration before touching the current tunnel or the
+	// register chain: a malformed one fails on its own, the tunnel that is up
+	// stays up, and the register retry goes on, so a valid reply in the same
+	// chain is still accepted.
+	wgData, serverKey, err := decodeWgData(jsonData)
+	if err != nil {
+		logger.Error("Rejected registration: %v", err)
+		regResult = "failure"
+		return
+	}
+
 	if chainData.ChainId != "" {
-		if chainData.ChainId != n.pendingRegisterChainId {
-			logger.Debug("Discarding duplicate/stale newt/wg/connect (chainId=%s, expected=%s)", chainData.ChainId, n.pendingRegisterChainId)
-			return
-		}
 		n.pendingRegisterChainId = ""
 	}
 
@@ -65,37 +110,6 @@ func (n *Newt) handleConnect(ctx context.Context, msg websocket.WSMessage) {
 		n.connected = false
 	}
 
-	logger.Debug("Received registration message data: %+v", msg.Data)
-
-	jsonData, err := json.Marshal(msg.Data)
-	if err != nil {
-		logger.Info(fmtErrMarshaling, err)
-		regResult = "failure"
-		return
-	}
-
-	// Unmarshal into a fresh WgData rather than the persistent n.wgData. Decoding a
-	// JSON array into an existing slice merges element-by-element by position, and a
-	// JSON null is a no-op for non-pointer fields, so reusing n.wgData lets a target
-	// inherit a stale expected status code (hcStatus) from the previous connection
-	// when the health-check rows arrive in a different order on reconnect.
-	var wgData WgData
-	if err := json.Unmarshal(jsonData, &wgData); err != nil {
-		logger.Info("Error unmarshaling target data: %v", err)
-		regResult = "failure"
-		return
-	}
-
-	// Parse the server's key once, as it comes in: a bad key fails this
-	// registration rather than the process, and the typed key converts
-	// without error everywhere it is used later. FixKey trimmed spaces
-	// before decoding, so trim here too.
-	serverKey, err := wgtypes.ParseKey(strings.TrimSpace(wgData.PublicKey))
-	if err != nil {
-		logger.Error("Invalid server public key in registration: %v", err)
-		regResult = "failure"
-		return
-	}
 	n.wgData = wgData
 	n.serverKey = serverKey
 
