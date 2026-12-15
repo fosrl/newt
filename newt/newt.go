@@ -82,6 +82,8 @@ type Newt struct {
 
 	// Current tunnel data
 	wgData WgData
+	// serverKey is wgData.PublicKey, parsed when the registration came in.
+	serverKey wgtypes.Key
 }
 
 // Init creates and initialises a Newt instance. It sets up the websocket

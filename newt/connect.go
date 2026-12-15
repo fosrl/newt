@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"runtime"
+	"strings"
 	"time"
 
 	"github.com/fosrl/newt/browsergateway"
@@ -21,6 +22,7 @@ import (
 	"golang.zx2c4.com/wireguard/conn"
 	"golang.zx2c4.com/wireguard/device"
 	wtun "golang.zx2c4.com/wireguard/tun"
+	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 )
 
 func (n *Newt) applyWgData(jsonData []byte) error {
@@ -84,21 +86,18 @@ func (n *Newt) handleConnect(ctx context.Context, msg websocket.WSMessage) {
 		return
 	}
 
-	// Convert the keys before building anything with them, so a bad key from
-	// the server fails this registration rather than ending the process.
-	serverKeyHex, err := util.FixKey(wgData.PublicKey)
+	// Parse the server's key once, as it comes in: a bad key fails this
+	// registration rather than the process, and the typed key converts
+	// without error everywhere it is used later. FixKey trimmed spaces
+	// before decoding, so trim here too.
+	serverKey, err := wgtypes.ParseKey(strings.TrimSpace(wgData.PublicKey))
 	if err != nil {
 		logger.Error("Invalid server public key in registration: %v", err)
 		regResult = "failure"
 		return
 	}
-	privateKeyHex, err := util.FixKey(n.privateKey.String())
-	if err != nil {
-		logger.Error("Invalid private key: %v", err)
-		regResult = "failure"
-		return
-	}
 	n.wgData = wgData
+	n.serverKey = serverKey
 
 	logger.Debug(fmtReceivedMsg, msg)
 
@@ -171,7 +170,7 @@ func (n *Newt) handleConnect(ctx context.Context, msg websocket.WSMessage) {
 public_key=%s
 allowed_ip=%s/32
 endpoint=%s
-persistent_keepalive_interval=5`, privateKeyHex, serverKeyHex, n.wgData.ServerIP, resolvedEndpoint)
+persistent_keepalive_interval=5`, util.FixKey(n.privateKey.String()), util.FixKey(n.serverKey.String()), n.wgData.ServerIP, resolvedEndpoint)
 
 	if err = n.dev.IpcSet(wgConfig); err != nil {
 		logger.Error("Failed to configure WireGuard device: %v", err)
@@ -211,7 +210,7 @@ persistent_keepalive_interval=5`, privateKeyHex, serverKeyHex, n.wgData.ServerIP
 	n.activeRemoteSubnets = nil
 	if len(n.wgData.RemoteExitNodeSubnets) > 0 {
 		for _, subnet := range n.wgData.RemoteExitNodeSubnets {
-			subnetCfg := fmt.Sprintf("public_key=%s\nallowed_ip=%s", serverKeyHex, subnet)
+			subnetCfg := fmt.Sprintf("public_key=%s\nallowed_ip=%s", util.FixKey(n.serverKey.String()), subnet)
 			if err := n.dev.IpcSet(subnetCfg); err != nil {
 				logger.Warn("Failed to add AllowedIP %s to main tunnel: %v", subnet, err)
 			}

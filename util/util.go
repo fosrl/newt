@@ -235,21 +235,18 @@ func FindAvailableUDPPort(minPort, maxPort uint16) (uint16, error) {
 	return 0, fmt.Errorf("no available consecutive UDP ports found in range %d-%d", minPort, maxPort)
 }
 
-// FixKey converts a base64 WireGuard key to the hex form the UAPI expects.
-// Keys can arrive from the server, so a key that isn't valid base64 is
-// returned as an error for the caller to handle rather than ending the process.
-func FixKey(key string) (string, error) {
+func FixKey(key string) string {
 	// Remove any whitespace
 	key = strings.TrimSpace(key)
 
 	// Decode from base64
 	decoded, err := base64.StdEncoding.DecodeString(key)
 	if err != nil {
-		return "", fmt.Errorf("error decoding base64 key: %w", err)
+		logger.Fatal("Error decoding base64: %v", err)
 	}
 
 	// Convert to hex
-	return hex.EncodeToString(decoded), nil
+	return hex.EncodeToString(decoded)
 }
 
 // this is the opposite of FixKey
