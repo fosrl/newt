@@ -274,8 +274,13 @@ func (n *Newt) registerHandlers(ctx context.Context) {
 			return
 		}
 
+		serverKeyHex, err := util.FixKey(n.wgData.PublicKey)
+		if err != nil {
+			logger.Error("Invalid server public key, not adding subnets: %v", err)
+			return
+		}
 		for _, subnet := range data.Subnets {
-			subnetCfg := fmt.Sprintf("public_key=%s\nallowed_ip=%s", util.FixKey(n.wgData.PublicKey), subnet)
+			subnetCfg := fmt.Sprintf("public_key=%s\nallowed_ip=%s", serverKeyHex, subnet)
 			if err := n.dev.IpcSet(subnetCfg); err != nil {
 				logger.Warn("Failed to add AllowedIP %s to main tunnel: %v", subnet, err)
 			}
@@ -349,12 +354,16 @@ func (n *Newt) registerHandlers(ctx context.Context) {
 		n.activeRemoteSubnets = remaining
 
 		if n.dev != nil && n.wgData.PublicKey != "" {
-			lines := fmt.Sprintf("public_key=%s\nreplace_allowed_ips=true\nallowed_ip=%s/32",
-				util.FixKey(n.wgData.PublicKey), n.wgData.ServerIP)
-			for _, s := range remaining {
-				lines += "\nallowed_ip=" + s
+			serverKeyHex, err := util.FixKey(n.wgData.PublicKey)
+			if err == nil {
+				lines := fmt.Sprintf("public_key=%s\nreplace_allowed_ips=true\nallowed_ip=%s/32",
+					serverKeyHex, n.wgData.ServerIP)
+				for _, s := range remaining {
+					lines += "\nallowed_ip=" + s
+				}
+				err = n.dev.IpcSet(lines)
 			}
-			if err := n.dev.IpcSet(lines); err != nil {
+			if err != nil {
 				logger.Warn("Failed to update WireGuard AllowedIPs after subnet removal: %v", err)
 			}
 		}

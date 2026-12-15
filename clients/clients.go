@@ -800,7 +800,11 @@ func (s *WireGuardService) syncPeers(desiredPeers []Peer) error {
 			logger.Warn("Invalid public key in desired peers: %s", peer.PublicKey)
 			continue
 		}
-		normalizedKey := util.FixKey(pubKey.String())
+		normalizedKey, err := util.FixKey(pubKey.String())
+		if err != nil {
+			logger.Warn("Invalid public key in desired peers: %s", peer.PublicKey)
+			continue
+		}
 		desiredPeerMap[normalizedKey] = peer
 	}
 
@@ -957,7 +961,12 @@ func (s *WireGuardService) ensureWireguardInterface(wgconfig WgConfig) error {
 		logger.Info("UAPI listener started")
 
 		// Configure WireGuard with private key
-		config := fmt.Sprintf("private_key=%s", util.FixKey(s.key.String()))
+		privateKeyHex, err := util.FixKey(s.key.String())
+		if err != nil {
+			s.mu.Unlock()
+			return fmt.Errorf("failed to configure WireGuard device: %v", err)
+		}
+		config := fmt.Sprintf("private_key=%s", privateKeyHex)
 
 		err = s.device.IpcSet(config)
 		if err != nil {
@@ -1030,7 +1039,12 @@ func (s *WireGuardService) ensureWireguardInterface(wgconfig WgConfig) error {
 	))
 
 	// Configure WireGuard with private key
-	config := fmt.Sprintf("private_key=%s", util.FixKey(s.key.String()))
+	privateKeyHex, err := util.FixKey(s.key.String())
+	if err != nil {
+		s.mu.Unlock()
+		return fmt.Errorf("failed to configure WireGuard device: %v", err)
+	}
+	config := fmt.Sprintf("private_key=%s", privateKeyHex)
 
 	err = s.device.IpcSet(config)
 	if err != nil {
@@ -1188,8 +1202,13 @@ func (s *WireGuardService) addPeerToDevice(peer Peer) error {
 		return fmt.Errorf("failed to parse public key: %v", err)
 	}
 
+	pubKeyHex, err := util.FixKey(pubKey.String())
+	if err != nil {
+		return fmt.Errorf("failed to parse public key: %v", err)
+	}
+
 	// Build IPC configuration string for the peer
-	config := fmt.Sprintf("public_key=%s", util.FixKey(pubKey.String()))
+	config := fmt.Sprintf("public_key=%s", pubKeyHex)
 
 	// Add allowed IPs
 	for _, allowedIP := range peer.AllowedIPs {
@@ -1280,8 +1299,13 @@ func (s *WireGuardService) removePeer(publicKey string) error {
 		return fmt.Errorf("failed to parse public key: %v", err)
 	}
 
+	pubKeyHex, err := util.FixKey(pubKey.String())
+	if err != nil {
+		return fmt.Errorf("failed to parse public key: %v", err)
+	}
+
 	// Build IPC configuration string to remove the peer
-	config := fmt.Sprintf("public_key=%s\nremove=true", util.FixKey(pubKey.String()))
+	config := fmt.Sprintf("public_key=%s\nremove=true", pubKeyHex)
 
 	if err := s.device.IpcSet(config); err != nil {
 		return fmt.Errorf("failed to remove peer: %v", err)
@@ -1326,8 +1350,14 @@ func (s *WireGuardService) handleUpdatePeer(msg websocket.WSMessage) {
 		return
 	}
 
+	pubKeyHex, err := util.FixKey(pubKey.String())
+	if err != nil {
+		logger.Info("Failed to parse public key: %v", err)
+		return
+	}
+
 	// Build IPC configuration string to update the peer
-	config := fmt.Sprintf("public_key=%s\nupdate_only=true", util.FixKey(pubKey.String()))
+	config := fmt.Sprintf("public_key=%s\nupdate_only=true", pubKeyHex)
 
 	// Handle AllowedIPs update
 	if len(request.AllowedIPs) > 0 {

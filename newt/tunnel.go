@@ -31,12 +31,16 @@ func (n *Newt) updateRemoteExitNodeSubnets(subnets []string) {
 	}
 
 	if n.dev != nil && n.wgData.PublicKey != "" {
-		lines := fmt.Sprintf("public_key=%s\nreplace_allowed_ips=true\nallowed_ip=%s/32",
-			util.FixKey(n.wgData.PublicKey), n.wgData.ServerIP)
-		for _, s := range subnets {
-			lines += "\nallowed_ip=" + s
+		serverKeyHex, err := util.FixKey(n.wgData.PublicKey)
+		if err == nil {
+			lines := fmt.Sprintf("public_key=%s\nreplace_allowed_ips=true\nallowed_ip=%s/32",
+				serverKeyHex, n.wgData.ServerIP)
+			for _, s := range subnets {
+				lines += "\nallowed_ip=" + s
+			}
+			err = n.dev.IpcSet(lines)
 		}
-		if err := n.dev.IpcSet(lines); err != nil {
+		if err != nil {
 			logger.Warn("Failed to update WireGuard AllowedIPs: %v", err)
 		}
 	}
