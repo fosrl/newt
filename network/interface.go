@@ -43,7 +43,13 @@ func ConfigureInterface(interfaceName string, tunnelIp string, mtu int) error {
 	case "darwin":
 		return configureDarwin(interfaceName, ip, ipNet)
 	case "windows":
-		return configureWindows(interfaceName, ip, ipNet)
+		if err := configureWindows(interfaceName, ip, ipNet); err != nil {
+			return err
+		}
+		// Unlike on Linux and macOS, wireguard-go's Windows TUN does not
+		// apply the MTU to the adapter, so it has to be done here.
+		configureWindowsIPInterface(interfaceName, mtu)
+		return nil
 	case "android":
 		return nil
 	case "ios":
