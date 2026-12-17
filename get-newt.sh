@@ -282,6 +282,88 @@ detect_existing_binary() {
     fi
 }
 
+# Check whether the installed version is equal to or newer than the target version.
+# Returns 0 if the installed version is equal to or newer, 1 otherwise.
+# Build metadata (+...) is ignored, and a pre-release (1.2.0-rc1) sorts below
+# its final release (1.2.0).
+version_is_current_or_newer() {
+    awk -v installed="$1" -v target="$2" '
+        function parse(v, out,    core, pre, i) {
+            sub(/^v/, "", v)
+            sub(/\+.*/, "", v)
+            i = index(v, "-")
+            if (i > 0) {
+                core = substr(v, 1, i - 1)
+                pre = substr(v, i + 1)
+            } else {
+                core = v
+                pre = ""
+            }
+            out["core"] = core
+            out["pre"] = pre
+        }
+        BEGIN {
+            parse(installed, I)
+            parse(target, T)
+
+            ni = split(I["core"], IC, ".")
+            nt = split(T["core"], TC, ".")
+            n = ni > nt ? ni : nt
+            for (i = 1; i <= n; i++) {
+                iv = IC[i] + 0
+                tv = TC[i] + 0
+                if (iv > tv) exit 0
+                if (iv < tv) exit 1
+            }
+
+            # Same numeric version: a final release beats a pre-release.
+            if (I["pre"] == T["pre"]) exit 0
+            if (I["pre"] == "") exit 0
+            if (T["pre"] == "") exit 1
+            exit (I["pre"] >= T["pre"]) ? 0 : 1
+        }
+    '
+}
+
+# Check the installed binary version and exit if no update is needed.
+# With a third argument of "exact" (the user asked for a specific version),
+# only an identical installed version is skipped, so older versions can still
+# be installed on purpose to roll back.
+check_installed_version() {
+    binary="$1"
+    target_version="$2"
+    mode="${3:-}"
+
+    if [ ! -x "$binary" ] || [ -z "$target_version" ]; then
+        return 0
+    fi
+
+    installed_version=$("$binary" --version 2>/dev/null |
+        grep -Eo 'v?[0-9]+(\.[0-9]+){1,3}(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?' |
+        head -n 1 |
+        sed 's/^v//' || true)
+
+    if [ -z "$installed_version" ]; then
+        print_warning "Could not determine installed Newt version. Proceeding with installation."
+        return 0
+    fi
+
+    print_status "Installed version: v${installed_version}"
+    print_status "Target version:    v${target_version}"
+
+    if [ "$installed_version" = "$target_version" ]; then
+        print_status "Newt is already up to date. Nothing to do."
+        exit 0
+    fi
+
+    if [ "$mode" != "exact" ] && version_is_current_or_newer "$installed_version" "$target_version"; then
+        print_status "Installed version is newer than the target version. Nothing to do."
+        exit 0
+    fi
+
+    print_status "Proceeding with installation of v${target_version}."
+}
+
 # Check if we need sudo for installation
 needs_sudo() {
     install_dir="$1"
@@ -449,8 +531,6 @@ main() {
 
     resolve_release
 
-    TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/newt.XXXXXX")
-
     PLATFORM=$(detect_platform)
     print_status "Detected platform: ${PLATFORM}"
 
@@ -471,6 +551,24 @@ main() {
     fi
 
     print_status "Install directory: ${INSTALL_DIR}"
+
+    # Check the installed version before creating temporary files or changing anything.
+    if [ -n "$CUSTOM_PATH" ]; then
+        CHECK_PATH="$CUSTOM_PATH"
+    else
+        case "$PLATFORM" in
+            *windows*) CHECK_PATH="${INSTALL_DIR}/newt.exe" ;;
+            *) CHECK_PATH="${INSTALL_DIR}/newt" ;;
+        esac
+    fi
+
+    if [ -n "$REQUESTED_VERSION" ]; then
+        check_installed_version "$CHECK_PATH" "$VERSION" exact
+    else
+        check_installed_version "$CHECK_PATH" "$VERSION"
+    fi
+
+    TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/newt.XXXXXX")
 
     # Check if we need sudo
     SUDO_CMD=$(get_sudo_cmd "$INSTALL_DIR")
