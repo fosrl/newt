@@ -85,76 +85,6 @@ func resolveIPs(host string, publicDNS []string) ([]net.IP, error) {
 	return nil, fmt.Errorf("DNS lookup failed using all upstream servers: %v", lastErr)
 }
 
-// HasRoute reports whether this host currently has a route to ip, by
-// connecting (not sending on) a UDP socket of ip's family. connect() on a UDP
-// socket only does a route lookup, so nothing goes on the wire.
-func HasRoute(ip net.IP) bool {
-	network := "udp6"
-	if ip.To4() != nil {
-		network = "udp4"
-	}
-	conn, err := net.DialUDP(network, nil, &net.UDPAddr{IP: ip, Port: 53})
-	if err != nil {
-		return false
-	}
-	_ = conn.Close()
-	return true
-}
-
-// hasRoute is HasRoute, swappable in tests.
-var hasRoute = HasRoute
-
-// orderCandidates deduplicates ips and orders them by preference: IPv4 with a
-// route, then IPv6 with a route, then the unrouted IPv4 and IPv6 addresses.
-// Order within each group is kept.
-//
-// The first entry is the address every single-address caller uses (the
-// WireGuard endpoint) and the one hole punching sends to first, so both reach
-// an exit node over the same address family. That matters because the NAT
-// mapping, and so the source address gerbil sees and reports to Pangolin, is
-// different per family; mixing families makes the reported endpoint flip.
-//
-// IPv4 stays preferred whenever it is routable, which keeps today's behavior
-// on IPv4 and dual-stack networks. An IPv6-only network has no IPv4 route, so
-// it gets the exit node's AAAA address and connects natively over IPv6.
-// Unrouted addresses are kept last rather than dropped: on an IPv6-only
-// network with NAT64, the shared bind rewrites an IPv4 destination to its
-// synthesized IPv6 form, so an A-only endpoint still works there.
-func orderCandidates(ips []net.IP) []net.IP {
-	seen := make(map[string]bool, len(ips))
-	var v4Routed, v6Routed, v4Other, v6Other []net.IP
-	for _, ip := range ips {
-		if v4 := ip.To4(); v4 != nil {
-			ip = v4
-		}
-		key := ip.String()
-		if seen[key] {
-			continue
-		}
-		seen[key] = true
-
-		isV4 := ip.To4() != nil
-		routed := hasRoute(ip)
-		switch {
-		case isV4 && routed:
-			v4Routed = append(v4Routed, ip)
-		case routed:
-			v6Routed = append(v6Routed, ip)
-		case isV4:
-			v4Other = append(v4Other, ip)
-		default:
-			v6Other = append(v6Other, ip)
-		}
-	}
-
-	ordered := make([]net.IP, 0, len(seen))
-	ordered = append(ordered, v4Routed...)
-	ordered = append(ordered, v6Routed...)
-	ordered = append(ordered, v4Other...)
-	ordered = append(ordered, v6Other...)
-	return ordered
-}
-
 // ResolveDomainUpstream resolves domain to the single address this host
 // should use to reach it (see orderCandidates), as "ip:port" (or a bare ip if
 // domain had no port).
@@ -184,6 +114,46 @@ func ResolveDomainUpstream(domain string, publicDNS []string) (string, error) {
 
 func ResolveDomain(domain string) (string, error) {
 	return ResolveDomainUpstream(domain, nil)
+}
+
+// ResolveDomainIPv4FirstUpstream resolves domain to its first IPv4 address
+// (or its first address if it has no IPv4 one), whatever this host's routes
+// are, as "ip:port" (or a bare ip if domain had no port).
+//
+// Unlike ResolveDomainUpstream, the answer doesn't depend on the network the
+// host is on, so it suits state that is added under one name and removed
+// later under the same name, such as olm's gateway bypass routes: those are
+// IPv4 host routes, and resolving again on removal has to find the address
+// the route was added for.
+func ResolveDomainIPv4FirstUpstream(domain string, publicDNS []string) (string, error) {
+	host, port, literalIP := splitDomainHostPort(domain)
+	if literalIP != nil {
+		if port != "" {
+			return net.JoinHostPort(literalIP.String(), port), nil
+		}
+		return literalIP.String(), nil
+	}
+
+	ips, err := resolveIPs(host, publicDNS)
+	if err != nil {
+		return "", err
+	}
+	if len(ips) == 0 {
+		return "", fmt.Errorf("no IP addresses found for domain %s", host)
+	}
+
+	ip := ips[0]
+	for _, candidate := range ips {
+		if v4 := candidate.To4(); v4 != nil {
+			ip = v4
+			break
+		}
+	}
+	ipAddr := ip.String()
+	if port != "" {
+		ipAddr = net.JoinHostPort(ipAddr, port)
+	}
+	return ipAddr, nil
 }
 
 // ResolveDomainAllUpstream resolves domain to every candidate address (all

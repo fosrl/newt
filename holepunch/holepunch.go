@@ -315,6 +315,27 @@ func (m *Manager) ResetServerHolepunchInterval() {
 	}
 }
 
+// RefreshAddresses resolves every exit node again and sends a hole punch to
+// each, for when the host's network changed in a way that may change which
+// address (and family) should be used: see util.ResolveDomainAll. Without it
+// the running loop keeps punching the addresses it resolved before the
+// change until the exit nodes are next updated.
+func (m *Manager) RefreshAddresses() {
+	m.triggerAddrCacheMu.Lock()
+	m.triggerAddrCache = nil
+	m.triggerAddrCacheMu.Unlock()
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.running && m.updateChan != nil {
+		select {
+		case m.updateChan <- struct{}{}:
+		default:
+			// A refresh is already pending.
+		}
+	}
+}
+
 // resolveExitNodeAddrs resolves exitNode.Endpoint to every candidate UDP
 // address (all address families) it currently has, in preference order (see
 // util.ResolveDomainAll). punchExitNode sends to the first that works, so a
