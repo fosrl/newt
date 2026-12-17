@@ -282,6 +282,80 @@ detect_existing_binary() {
     fi
 }
 
+# Check whether the installed version is equal to or newer than the target version.
+# Returns 0 if the installed version is equal to or newer, 1 otherwise.
+version_is_current_or_newer() {
+    installed_version="$1"
+    target_version="$2"
+
+    installed_version=$(printf '%s' "$installed_version" | sed 's/^v//')
+    target_version=$(printf '%s' "$target_version" | sed 's/^v//')
+
+    if [ "$installed_version" = "$target_version" ]; then
+        return 0
+    fi
+
+    # Use version-aware sorting to compare numeric version components.
+    if command -v sort >/dev/null 2>&1 && sort -V </dev/null >/dev/null 2>&1; then
+        highest_version=$(printf '%s\n%s\n' "$installed_version" "$target_version" | sort -V | tail -n 1)
+        [ "$highest_version" = "$installed_version" ]
+        return
+    fi
+
+    # Portable fallback for systems without sort -V.
+    awk -v installed="$installed_version" -v target="$target_version" '
+        BEGIN {
+            ni = split(installed, I, ".")
+            nt = split(target, T, ".")
+            n = ni > nt ? ni : nt
+
+            for (i = 1; i <= n; i++) {
+                iv = I[i] + 0
+                tv = T[i] + 0
+
+                if (iv > tv) exit 0
+                if (iv < tv) exit 1
+            }
+
+            exit 0
+        }
+    '
+}
+
+# Check the installed binary version and exit if no update is needed.
+check_installed_version() {
+    binary="$1"
+    target_version="$2"
+
+    if [ ! -x "$binary" ] || [ -z "$target_version" ]; then
+        return 0
+    fi
+
+    installed_version=$("$binary" --version 2>/dev/null |
+        grep -Eo 'v?[0-9]+(\.[0-9]+){1,3}(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?' |
+        head -n 1 |
+        sed 's/^v//' || true)
+
+    if [ -z "$installed_version" ]; then
+        print_warning "Could not determine installed Newt version. Proceeding with installation."
+        return 0
+    fi
+
+    print_status "Installed version: v${installed_version}"
+    print_status "Target version:    v${target_version}"
+
+    if version_is_current_or_newer "$installed_version" "$target_version"; then
+        if [ "$installed_version" = "$target_version" ]; then
+            print_status "Newt is already up to date. Nothing to do."
+        else
+            print_status "Installed version is newer than the target version. Nothing to do."
+        fi
+        exit 0
+    fi
+
+    print_status "A newer version is available. Proceeding with installation."
+}
+
 # Check if we need sudo for installation
 needs_sudo() {
     install_dir="$1"
@@ -449,8 +523,6 @@ main() {
 
     resolve_release
 
-    TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/newt.XXXXXX")
-
     PLATFORM=$(detect_platform)
     print_status "Detected platform: ${PLATFORM}"
 
@@ -471,6 +543,20 @@ main() {
     fi
 
     print_status "Install directory: ${INSTALL_DIR}"
+
+    # Check the installed version before creating temporary files or changing anything.
+    if [ -n "$CUSTOM_PATH" ]; then
+        CHECK_PATH="$CUSTOM_PATH"
+    else
+        case "$PLATFORM" in
+            *windows*) CHECK_PATH="${INSTALL_DIR}/newt.exe" ;;
+            *) CHECK_PATH="${INSTALL_DIR}/newt" ;;
+        esac
+    fi
+
+    check_installed_version "$CHECK_PATH" "$VERSION"
+
+    TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/newt.XXXXXX")
 
     # Check if we need sudo
     SUDO_CMD=$(get_sudo_cmd "$INSTALL_DIR")
