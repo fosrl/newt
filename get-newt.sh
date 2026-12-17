@@ -284,48 +284,55 @@ detect_existing_binary() {
 
 # Check whether the installed version is equal to or newer than the target version.
 # Returns 0 if the installed version is equal to or newer, 1 otherwise.
+# Build metadata (+...) is ignored, and a pre-release (1.2.0-rc1) sorts below
+# its final release (1.2.0).
 version_is_current_or_newer() {
-    installed_version="$1"
-    target_version="$2"
-
-    installed_version=$(printf '%s' "$installed_version" | sed 's/^v//')
-    target_version=$(printf '%s' "$target_version" | sed 's/^v//')
-
-    if [ "$installed_version" = "$target_version" ]; then
-        return 0
-    fi
-
-    # Use version-aware sorting to compare numeric version components.
-    if command -v sort >/dev/null 2>&1 && sort -V </dev/null >/dev/null 2>&1; then
-        highest_version=$(printf '%s\n%s\n' "$installed_version" "$target_version" | sort -V | tail -n 1)
-        [ "$highest_version" = "$installed_version" ]
-        return
-    fi
-
-    # Portable fallback for systems without sort -V.
-    awk -v installed="$installed_version" -v target="$target_version" '
+    awk -v installed="$1" -v target="$2" '
+        function parse(v, out,    core, pre, i) {
+            sub(/^v/, "", v)
+            sub(/\+.*/, "", v)
+            i = index(v, "-")
+            if (i > 0) {
+                core = substr(v, 1, i - 1)
+                pre = substr(v, i + 1)
+            } else {
+                core = v
+                pre = ""
+            }
+            out["core"] = core
+            out["pre"] = pre
+        }
         BEGIN {
-            ni = split(installed, I, ".")
-            nt = split(target, T, ".")
+            parse(installed, I)
+            parse(target, T)
+
+            ni = split(I["core"], IC, ".")
+            nt = split(T["core"], TC, ".")
             n = ni > nt ? ni : nt
-
             for (i = 1; i <= n; i++) {
-                iv = I[i] + 0
-                tv = T[i] + 0
-
+                iv = IC[i] + 0
+                tv = TC[i] + 0
                 if (iv > tv) exit 0
                 if (iv < tv) exit 1
             }
 
-            exit 0
+            # Same numeric version: a final release beats a pre-release.
+            if (I["pre"] == T["pre"]) exit 0
+            if (I["pre"] == "") exit 0
+            if (T["pre"] == "") exit 1
+            exit (I["pre"] >= T["pre"]) ? 0 : 1
         }
     '
 }
 
 # Check the installed binary version and exit if no update is needed.
+# With a third argument of "exact" (the user asked for a specific version),
+# only an identical installed version is skipped, so older versions can still
+# be installed on purpose to roll back.
 check_installed_version() {
     binary="$1"
     target_version="$2"
+    mode="${3:-}"
 
     if [ ! -x "$binary" ] || [ -z "$target_version" ]; then
         return 0
@@ -344,16 +351,17 @@ check_installed_version() {
     print_status "Installed version: v${installed_version}"
     print_status "Target version:    v${target_version}"
 
-    if version_is_current_or_newer "$installed_version" "$target_version"; then
-        if [ "$installed_version" = "$target_version" ]; then
-            print_status "Newt is already up to date. Nothing to do."
-        else
-            print_status "Installed version is newer than the target version. Nothing to do."
-        fi
+    if [ "$installed_version" = "$target_version" ]; then
+        print_status "Newt is already up to date. Nothing to do."
         exit 0
     fi
 
-    print_status "A newer version is available. Proceeding with installation."
+    if [ "$mode" != "exact" ] && version_is_current_or_newer "$installed_version" "$target_version"; then
+        print_status "Installed version is newer than the target version. Nothing to do."
+        exit 0
+    fi
+
+    print_status "Proceeding with installation of v${target_version}."
 }
 
 # Check if we need sudo for installation
@@ -554,7 +562,11 @@ main() {
         esac
     fi
 
-    check_installed_version "$CHECK_PATH" "$VERSION"
+    if [ -n "$REQUESTED_VERSION" ]; then
+        check_installed_version "$CHECK_PATH" "$VERSION" exact
+    else
+        check_installed_version "$CHECK_PATH" "$VERSION"
+    fi
 
     TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/newt.XXXXXX")
 
