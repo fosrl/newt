@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net"
+	"strconv"
 	"strings"
 
 	mathrand "math/rand/v2"
@@ -84,21 +85,79 @@ func resolveIPs(host string, publicDNS []string) ([]net.IP, error) {
 	return nil, fmt.Errorf("DNS lookup failed using all upstream servers: %v", lastErr)
 }
 
-// pickAddr chooses a single address from ips, preferring IPv4 for
-// backward-compatible callers that only ever use one address (e.g. a
-// WireGuard peer endpoint). Returns "" if ips is empty.
-func pickAddr(ips []net.IP) string {
-	for _, ip := range ips {
-		if ipv4 := ip.To4(); ipv4 != nil {
-			return ipv4.String()
-		}
+// HasRoute reports whether this host currently has a route to ip, by
+// connecting (not sending on) a UDP socket of ip's family. connect() on a UDP
+// socket only does a route lookup, so nothing goes on the wire.
+func HasRoute(ip net.IP) bool {
+	network := "udp6"
+	if ip.To4() != nil {
+		network = "udp4"
 	}
-	if len(ips) == 0 {
-		return ""
+	conn, err := net.DialUDP(network, nil, &net.UDPAddr{IP: ip, Port: 53})
+	if err != nil {
+		return false
 	}
-	return ips[0].String()
+	_ = conn.Close()
+	return true
 }
 
+// hasRoute is HasRoute, swappable in tests.
+var hasRoute = HasRoute
+
+// orderCandidates deduplicates ips and orders them by preference: IPv4 with a
+// route, then IPv6 with a route, then the unrouted IPv4 and IPv6 addresses.
+// Order within each group is kept.
+//
+// The first entry is the address every single-address caller uses (the
+// WireGuard endpoint) and the one hole punching sends to first, so both reach
+// an exit node over the same address family. That matters because the NAT
+// mapping, and so the source address gerbil sees and reports to Pangolin, is
+// different per family; mixing families makes the reported endpoint flip.
+//
+// IPv4 stays preferred whenever it is routable, which keeps today's behavior
+// on IPv4 and dual-stack networks. An IPv6-only network has no IPv4 route, so
+// it gets the exit node's AAAA address and connects natively over IPv6.
+// Unrouted addresses are kept last rather than dropped: on an IPv6-only
+// network with NAT64, the shared bind rewrites an IPv4 destination to its
+// synthesized IPv6 form, so an A-only endpoint still works there.
+func orderCandidates(ips []net.IP) []net.IP {
+	seen := make(map[string]bool, len(ips))
+	var v4Routed, v6Routed, v4Other, v6Other []net.IP
+	for _, ip := range ips {
+		if v4 := ip.To4(); v4 != nil {
+			ip = v4
+		}
+		key := ip.String()
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+
+		isV4 := ip.To4() != nil
+		routed := hasRoute(ip)
+		switch {
+		case isV4 && routed:
+			v4Routed = append(v4Routed, ip)
+		case routed:
+			v6Routed = append(v6Routed, ip)
+		case isV4:
+			v4Other = append(v4Other, ip)
+		default:
+			v6Other = append(v6Other, ip)
+		}
+	}
+
+	ordered := make([]net.IP, 0, len(seen))
+	ordered = append(ordered, v4Routed...)
+	ordered = append(ordered, v6Routed...)
+	ordered = append(ordered, v4Other...)
+	ordered = append(ordered, v6Other...)
+	return ordered
+}
+
+// ResolveDomainUpstream resolves domain to the single address this host
+// should use to reach it (see orderCandidates), as "ip:port" (or a bare ip if
+// domain had no port).
 func ResolveDomainUpstream(domain string, publicDNS []string) (string, error) {
 	host, port, literalIP := splitDomainHostPort(domain)
 	if literalIP != nil {
@@ -116,7 +175,7 @@ func ResolveDomainUpstream(domain string, publicDNS []string) (string, error) {
 		return "", fmt.Errorf("no IP addresses found for domain %s", host)
 	}
 
-	ipAddr := pickAddr(ips)
+	ipAddr := orderCandidates(ips)[0].String()
 	if port != "" {
 		ipAddr = net.JoinHostPort(ipAddr, port)
 	}
@@ -129,12 +188,9 @@ func ResolveDomain(domain string) (string, error) {
 
 // ResolveDomainAllUpstream resolves domain to every candidate address (all
 // families, deduplicated), each formatted as "ip:port" (or bare ip if domain
-// had no port). Unlike ResolveDomainUpstream, which collapses to a single
-// IPv4-preferred address, this lets a caller that can try more than one
-// candidate (e.g. UDP hole punching) reach the destination over whichever
-// address family the local network path actually has a route for, instead of
-// always preferring an IPv4 address that may be completely unreachable (e.g.
-// on an IPv6-only/NAT64 network). See
+// had no port), in preference order (see orderCandidates). The first entry is
+// always the address ResolveDomainUpstream returns; callers that can fall
+// back (hole punching, dialing the server) try the rest in order. See
 // https://github.com/fosrl/olm/issues/108.
 func ResolveDomainAllUpstream(domain string, publicDNS []string) ([]string, error) {
 	host, port, literalIP := splitDomainHostPort(domain)
@@ -153,20 +209,27 @@ func ResolveDomainAllUpstream(domain string, publicDNS []string) ([]string, erro
 		return nil, fmt.Errorf("no IP addresses found for domain %s", host)
 	}
 
-	seen := make(map[string]bool, len(ips))
-	results := make([]string, 0, len(ips))
-	for _, ip := range ips {
+	ordered := orderCandidates(ips)
+	results := make([]string, 0, len(ordered))
+	for _, ip := range ordered {
 		s := ip.String()
-		if seen[s] {
-			continue
-		}
-		seen[s] = true
 		if port != "" {
 			s = net.JoinHostPort(s, port)
 		}
 		results = append(results, s)
 	}
 	return results, nil
+}
+
+// WithDefaultPort returns endpoint as host:port, adding port when endpoint has
+// none. Bare and bracketed IPv6 literals ("2001:db8::1", "[2001:db8::1]") get
+// the port too; checking for a ":" would take them as already having one.
+func WithDefaultPort(endpoint string, port int) string {
+	if _, _, err := net.SplitHostPort(endpoint); err == nil {
+		return endpoint
+	}
+	host := strings.TrimSuffix(strings.TrimPrefix(endpoint, "["), "]")
+	return net.JoinHostPort(host, strconv.Itoa(port))
 }
 
 // ResolveDomainAll is ResolveDomainAllUpstream using only the system/platform
