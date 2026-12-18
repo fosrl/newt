@@ -57,10 +57,10 @@ concurrency:
 
 jobs:
   # ---------------------------------------------------------------------------
-  # 1) Start AWS EC2 runner instances
+  # 1) Prepare shared build metadata (image created timestamp)
   # ---------------------------------------------------------------------------
   pre-run:
-    name: Start AWS EC2 runners
+    name: Prepare build metadata
     runs-on: ubuntu-latest
     permissions: write-all
     outputs:
@@ -73,21 +73,22 @@ jobs:
           set -euo pipefail
           echo "image_created=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
 
-      - name: Configure AWS credentials (OIDC)
-        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
-        with:
-          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/${{ secrets.AWS_ROLE_NAME }}
-          role-duration-seconds: 3600
-          aws-region: ${{ secrets.AWS_REGION }}
+      # EC2 runners are no longer used; release jobs run on the self-hosted Mac mini.
+      # - name: Configure AWS credentials (OIDC)
+      #   uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+      #   with:
+      #     role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/${{ secrets.AWS_ROLE_NAME }}
+      #     role-duration-seconds: 3600
+      #     aws-region: ${{ secrets.AWS_REGION }}
 
-      - name: Verify AWS identity
-        run: aws sts get-caller-identity
+      # - name: Verify AWS identity
+      #   run: aws sts get-caller-identity
 
-      - name: Start EC2 instances
-        run: |
-          aws ec2 start-instances --instance-ids ${{ secrets.EC2_INSTANCE_ID_AMD_RUNNER }}
-          aws ec2 start-instances --instance-ids ${{ secrets.EC2_INSTANCE_ID_ARM_RUNNER }}
-          echo "EC2 instances started"
+      # - name: Start EC2 instances
+      #   run: |
+      #     aws ec2 start-instances --instance-ids ${{ secrets.EC2_INSTANCE_ID_AMD_RUNNER }}
+      #     aws ec2 start-instances --instance-ids ${{ secrets.EC2_INSTANCE_ID_ARM_RUNNER }}
+      #     echo "EC2 instances started"
 
   # ---------------------------------------------------------------------------
   # 2) Prepare release
@@ -96,7 +97,8 @@ jobs:
     if: github.event_name == 'workflow_dispatch'
     name: Prepare release (create tag)
     needs: [pre-run]
-    runs-on: [self-hosted, linux, x64]
+    # runs-on: [self-hosted, linux, x64]
+    runs-on: [self-hosted, macos, arm64, pangolin-release]
     permissions:
       contents: write
     steps:
@@ -148,7 +150,8 @@ jobs:
     name: Build image (linux/amd64)
     needs: [pre-run, prepare]
     if: ${{ !cancelled() && needs.pre-run.result == 'success' && ((github.event_name == 'push' && github.actor != 'github-actions[bot]' && needs.prepare.result == 'skipped') || (github.event_name == 'workflow_dispatch' && (needs.prepare.result == 'success' || needs.prepare.result == 'skipped'))) }}
-    runs-on: [self-hosted, linux, x64]
+    # runs-on: [self-hosted, linux, x64]
+    runs-on: [self-hosted, macos, arm64, pangolin-release]
     timeout-minutes: 120
     env:
       DOCKERHUB_IMAGE: docker.io/${{ github.repository_owner }}/${{ github.event.repository.name }}
@@ -306,7 +309,8 @@ jobs:
     name: Build image (linux/arm64)
     needs: [pre-run, prepare]
     if: ${{ !cancelled() && needs.pre-run.result == 'success' && ((github.event_name == 'push' && github.actor != 'github-actions[bot]' && needs.prepare.result == 'skipped') || (github.event_name == 'workflow_dispatch' && (needs.prepare.result == 'success' || needs.prepare.result == 'skipped'))) }}
-    runs-on: [self-hosted, linux, arm64] # NOTE: ensure label exists on runner
+    # runs-on: [self-hosted, linux, arm64]
+    runs-on: [self-hosted, macos, arm64, pangolin-release]
     timeout-minutes: 120
     env:
       DOCKERHUB_IMAGE: docker.io/${{ github.repository_owner }}/${{ github.event.repository.name }}
@@ -431,7 +435,8 @@ jobs:
     name: Build image (linux/arm/v7)
     needs: [pre-run, prepare]
     if: ${{ !cancelled() && needs.pre-run.result == 'success' && ((github.event_name == 'push' && github.actor != 'github-actions[bot]' && needs.prepare.result == 'skipped') || (github.event_name == 'workflow_dispatch' && (needs.prepare.result == 'success' || needs.prepare.result == 'skipped'))) }}
-    runs-on: [self-hosted, linux, arm64]
+    # runs-on: [self-hosted, linux, arm64]
+    runs-on: [self-hosted, macos, arm64, pangolin-release]
     timeout-minutes: 120
     env:
       DOCKERHUB_IMAGE: docker.io/${{ github.repository_owner }}/${{ github.event.repository.name }}
@@ -548,7 +553,8 @@ jobs:
     name: Create multi-arch manifests
     needs: [build-amd, build-arm, build-armv7]
     if: ${{ !cancelled() && needs.build-amd.result == 'success' && needs.build-arm.result == 'success' && needs.build-armv7.result == 'success' }}
-    runs-on: [self-hosted, linux, x64] # NOTE: ensure label exists on runner
+    # runs-on: [self-hosted, linux, x64]
+    runs-on: [self-hosted, macos, arm64, pangolin-release]
     timeout-minutes: 30
     env:
       DOCKERHUB_IMAGE: docker.io/${{ github.repository_owner }}/${{ github.event.repository.name }}
@@ -637,7 +643,8 @@ jobs:
     name: Sign, attest, and build binaries
     needs: [create-manifest, build-amd]
     if: ${{ !cancelled() && needs.create-manifest.result == 'success' && needs.build-amd.result == 'success' }}
-    runs-on: [self-hosted, linux, x64] # NOTE: ensure label exists on runner
+    # runs-on: [self-hosted, linux, x64]
+    runs-on: [self-hosted, macos, arm64, pangolin-release]
     timeout-minutes: 120
     outputs:
       ghcr_digest: ${{ steps.digests.outputs.ghcr_digest }}
@@ -697,8 +704,12 @@ jobs:
           if command -v jq >/dev/null 2>&1; then
             exit 0
           fi
-          sudo apt-get update -y
-          sudo apt-get install -y jq
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            brew install jq
+          else
+            sudo apt-get update -y
+            sudo apt-get install -y jq
+          fi
 
       - name: Set up Docker Buildx (needed for imagetools)
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -913,6 +924,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # The Advantech Makefile uses GNU tar flags (--owner/--group/--mtime) that bsdtar lacks.
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            brew list gnu-tar >/dev/null 2>&1 || brew install gnu-tar
+            export PATH="$(brew --prefix gnu-tar)/libexec/gnubin:$PATH"
+          fi
           ADVANTECH_DIR="packages/advantech"
 
           mkdir -p "${ADVANTECH_DIR}/bin"
