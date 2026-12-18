@@ -356,10 +356,10 @@ func (m *Monitor) monitorTarget(target *Target) {
 
 	// Initial check
 	oldStatus := target.Status
+	oldLastError := target.LastError
 	m.performHealthCheck(target)
 
-	// Notify callback after initial check if status changed or if it's the first check
-	if (oldStatus != target.Status || oldStatus == StatusUnknown) && m.callback != nil {
+	if (oldStatus != target.Status || oldStatus == StatusUnknown || oldLastError != target.LastError) && m.callback != nil {
 		logger.Info("Target %d initial status: %s", target.Config.ID, target.Status.String())
 		go m.callback(m.GetTargets())
 	}
@@ -381,6 +381,7 @@ func (m *Monitor) monitorTarget(target *Target) {
 			return
 		case <-target.timer.C:
 			oldStatus := target.Status
+			oldLastError := target.LastError
 			m.performHealthCheck(target)
 
 			// Update timer interval if status changed
@@ -398,10 +399,9 @@ func (m *Monitor) monitorTarget(target *Target) {
 			// Reset timer for next check with current interval
 			target.timer.Reset(interval)
 
-			// Notify callback if status changed
-			if oldStatus != target.Status && m.callback != nil {
-				logger.Info("Target %d status changed: %s -> %s",
-					target.Config.ID, oldStatus.String(), target.Status.String())
+			if (oldStatus != target.Status || oldLastError != target.LastError) && m.callback != nil {
+				logger.Info("Target %d status changed: %s -> %s, last error: %q",
+					target.Config.ID, oldStatus.String(), target.Status.String(), target.LastError)
 				go m.callback(m.GetTargets())
 			}
 		}
