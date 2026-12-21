@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"strconv"
 	"sync"
 	"time"
 
@@ -370,7 +371,7 @@ func (h *HTTPHandler) getProxy(target HTTPTarget) *httputil.ReverseProxy {
 
 	targetURL := &url.URL{
 		Scheme: scheme,
-		Host:   fmt.Sprintf("%s:%d", target.DestAddr, target.DestPort),
+		Host:   net.JoinHostPort(target.DestAddr, strconv.Itoa(int(target.DestPort))),
 	}
 	var transport http.RoundTripper = http.DefaultTransport
 	if target.Scheme == "https" {

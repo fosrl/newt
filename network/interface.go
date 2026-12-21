@@ -13,6 +13,10 @@ import (
 	"github.com/vishvananda/netlink"
 )
 
+// ifaFlagNoDAD is IFA_F_NODAD from linux/if_addr.h. Defined here because
+// this file also builds on platforms whose x/sys/unix lacks it.
+const ifaFlagNoDAD = 0x02
+
 // ConfigureInterface configures a network interface with an IP address and brings it up
 func ConfigureInterface(interfaceName string, tunnelIp string, mtu int) error {
 	logger.Info("The tunnel IP is: %s", tunnelIp)
@@ -23,14 +27,19 @@ func ConfigureInterface(interfaceName string, tunnelIp string, mtu int) error {
 		return fmt.Errorf("invalid IP address: %v", err)
 	}
 
-	// Convert CIDR mask to dotted decimal format (e.g., 255.255.255.0)
-	mask := net.IP(ipNet.Mask).String()
 	destinationAddress := ip.String()
 
 	logger.Debug("The destination address is: %s", destinationAddress)
 
 	// network.SetTunnelRemoteAddress() // what does this do?
-	SetIPv4Settings([]string{destinationAddress}, []string{mask})
+	if ip.To4() != nil {
+		// Convert CIDR mask to dotted decimal format (e.g., 255.255.255.0)
+		mask := net.IP(ipNet.Mask).String()
+		SetIPv4Settings([]string{destinationAddress}, []string{mask})
+	} else {
+		prefixLength, _ := ipNet.Mask.Size()
+		SetIPv6Settings([]string{destinationAddress}, []string{strconv.Itoa(prefixLength)})
+	}
 	SetMTU(mtu)
 
 	if interfaceName == "" {
@@ -130,7 +139,12 @@ func configureDarwin(interfaceName string, ip net.IP, ipNet *net.IPNet) error {
 	prefix, _ := ipNet.Mask.Size()
 	ipStr := fmt.Sprintf("%s/%d", ip.String(), prefix)
 
+	// utun is point-to-point: an IPv4 address needs a destination address
+	// (its own, as wireguard-go's wg-quick does), an IPv6 one does not.
 	cmd := exec.Command("/sbin/ifconfig", interfaceName, "inet", ipStr, ip.String(), "alias")
+	if ip.To4() == nil {
+		cmd = exec.Command("/sbin/ifconfig", interfaceName, "inet6", ipStr, "alias")
+	}
 	logger.Info("Running command: %v", cmd)
 
 	out, err := cmd.CombinedOutput()
@@ -164,6 +178,12 @@ func configureLinux(interfaceName string, ip net.IP, ipNet *net.IPNet) error {
 			Mask: ipNet.Mask,
 		},
 	}
+	if ip.To4() == nil {
+		// Skip duplicate address detection: nothing else can hold an
+		// address on a tunnel, and until DAD finishes (about a second) the
+		// address is tentative and can't be used as a source.
+		addr.Flags = ifaFlagNoDAD
+	}
 
 	// Add the IP address to the interface
 	if err := netlink.AddrAdd(link, addr); err != nil {
@@ -178,20 +198,26 @@ func configureLinux(interfaceName string, ip net.IP, ipNet *net.IPNet) error {
 	return nil
 }
 
-// AddSecondaryAddress adds an additional IP address (given as CIDR, e.g. "10.10.0.5/32")
-// to an already-configured interface. It also records the address in the shared
-// NetworkSettings (see AddIPv4Address) so mobile (iOS/Android) packet-tunnel providers
-// pick it up on their next settings poll - those platforms have no OS-level interface
-// to configure directly, so this is the only way they learn about the address.
+// AddSecondaryAddress adds an additional IP address (given as CIDR, e.g. "10.10.0.5/32"
+// or "fd00::5/120") to an already-configured interface. It also records the address in
+// the shared NetworkSettings (see AddIPv4Address and AddIPv6Address) so mobile
+// (iOS/Android) packet-tunnel providers pick it up on their next settings poll - those
+// platforms have no OS-level interface to configure directly, so this is the only way
+// they learn about the address.
 func AddSecondaryAddress(interfaceName string, addr string) error {
 	ip, ipNet, err := net.ParseCIDR(addr)
 	if err != nil {
 		return fmt.Errorf("invalid IP address: %v", err)
 	}
 
-	mask := net.IP(ipNet.Mask).String()
-	if err := AddIPv4Address(ip.String(), mask); err != nil {
-		return err
+	if ip.To4() != nil {
+		mask := net.IP(ipNet.Mask).String()
+		if err := AddIPv4Address(ip.String(), mask); err != nil {
+			return err
+		}
+	} else {
+		prefixLength, _ := ipNet.Mask.Size()
+		AddIPv6Address(ip.String(), prefixLength)
 	}
 
 	if interfaceName == "" {
@@ -219,7 +245,11 @@ func RemoveSecondaryAddress(interfaceName string, addr string) error {
 		return fmt.Errorf("invalid IP address: %v", err)
 	}
 
-	RemoveIPv4Address(ip.String())
+	if ip.To4() != nil {
+		RemoveIPv4Address(ip.String())
+	} else {
+		RemoveIPv6Address(ip.String())
+	}
 
 	if interfaceName == "" {
 		return nil
@@ -265,7 +295,11 @@ func removeDarwinAddress(interfaceName string, ip net.IP, ipNet *net.IPNet) erro
 	prefix, _ := ipNet.Mask.Size()
 	ipStr := fmt.Sprintf("%s/%d", ip.String(), prefix)
 
-	cmd := exec.Command("/sbin/ifconfig", interfaceName, "inet", ipStr, "-alias")
+	family := "inet"
+	if ip.To4() == nil {
+		family = "inet6"
+	}
+	cmd := exec.Command("/sbin/ifconfig", interfaceName, family, ipStr, "-alias")
 	logger.Info("Running command: %v", cmd)
 
 	out, err := cmd.CombinedOutput()

@@ -19,7 +19,34 @@ import (
 const (
 	rtnUnicast = 1
 	familyV4   = 2
+	familyV6   = 10
 )
+
+// isIPv6Destination reports whether a route destination ("addr/n" or a bare
+// address) is IPv6.
+func isIPv6Destination(destination string) bool {
+	host, _, _ := strings.Cut(strings.TrimSpace(destination), "/")
+	ip := net.ParseIP(host)
+	return ip != nil && ip.To4() == nil
+}
+
+// darwinFamilyFlag is route(8)'s address family flag for destination.
+func darwinFamilyFlag(destination string) string {
+	if isIPv6Destination(destination) {
+		return "-inet6"
+	}
+	return "-inet"
+}
+
+// sourceForDestination returns sourceIP if it is of destination's address
+// family, otherwise "". Callers pass the tunnel's IPv4 address as the source
+// for every route; an IPv6 route can't use it.
+func sourceForDestination(destination, sourceIP string) string {
+	if sourceIP == "" || isIPv6Destination(destination) != isIPv6Destination(sourceIP) {
+		return ""
+	}
+	return sourceIP
+}
 
 // VPNRouteMetric is the route metric/priority assigned to routes we add for
 // the tunnel, so that an overlapping local/connected route is always
@@ -81,6 +108,7 @@ func DarwinAddRouteWithSource(destination string, gateway string, interfaceName 
 	if NativeConfigDisabled {
 		return nil
 	}
+	sourceIP = sourceForDestination(destination, sourceIP)
 
 	if !darwinRouteSocketDisabled() {
 		err := darwinRouteSocketAdd(destination, gateway, interfaceName, sourceIP)
@@ -101,10 +129,10 @@ func DarwinAddRouteWithSource(destination string, gateway string, interfaceName 
 
 	if gateway != "" {
 		// Route with specific gateway
-		args = []string{"-q", "-n", "add", "-inet", destination, "-gateway", gateway}
+		args = []string{"-q", "-n", "add", darwinFamilyFlag(destination), destination, "-gateway", gateway}
 	} else if interfaceName != "" {
 		// Route via interface
-		args = []string{"-q", "-n", "add", "-inet", destination, "-interface", interfaceName}
+		args = []string{"-q", "-n", "add", darwinFamilyFlag(destination), destination, "-interface", interfaceName}
 	} else {
 		return fmt.Errorf("either gateway or interface must be specified")
 	}
@@ -148,7 +176,7 @@ func DarwinRemoveRoute(destination string) error {
 		}
 	}
 
-	cmd := exec.Command("route", "-q", "-n", "delete", "-inet", destination)
+	cmd := exec.Command("route", "-q", "-n", "delete", darwinFamilyFlag(destination), destination)
 	logger.Info("Running command: %v", cmd)
 
 	out, err := cmd.CombinedOutput()
@@ -256,7 +284,7 @@ func LinuxRemoveRoute(destination string, interfaceName string) error {
 // after the network comes back installs the route.
 var ErrNoPhysicalRoute = errors.New("no route outside the tunnel")
 
-// LinuxAddBypassRoute adds an explicit /32 host route for destIP via
+// LinuxAddBypassRoute adds an explicit host route (/32 or /128) for destIP via
 // whatever gateway/interface the kernel currently uses to reach it, so a
 // broader route added afterward (e.g. a gateway/full-tunnel default route)
 // can never capture this destination - see AddBypassRouteForDestination.
@@ -270,16 +298,16 @@ func LinuxAddBypassRoute(destIP string, tunnelInterface string) error {
 	return err
 }
 
-// linuxEnsureBypassRoute makes the /32 route to destIP match the current
+// linuxEnsureBypassRoute makes the host route to destIP match the current
 // physical path (see linuxBypassNextHop), replacing or adding it as needed.
 // Returns whether the routing table was changed.
 func linuxEnsureBypassRoute(destIP string, tunnelInterface string) (bool, error) {
-	ip := net.ParseIP(destIP).To4()
+	ip, bits, family := parseBypassDestination(destIP)
 	if ip == nil {
-		return false, fmt.Errorf("invalid IPv4 destination address: %s", destIP)
+		return false, fmt.Errorf("invalid destination address: %s", destIP)
 	}
 
-	routes, err := netlink.RouteList(nil, familyV4)
+	routes, err := netlink.RouteList(nil, family)
 	if err != nil {
 		return false, fmt.Errorf("failed to list routes: %v", err)
 	}
@@ -308,7 +336,7 @@ func linuxEnsureBypassRoute(destIP string, tunnelInterface string) (bool, error)
 	}
 
 	route := &netlink.Route{
-		Dst:       &net.IPNet{IP: ip, Mask: net.CIDRMask(32, 32)},
+		Dst:       &net.IPNet{IP: ip, Mask: net.CIDRMask(bits, bits)},
 		Gw:        gw,
 		LinkIndex: linkIndex,
 	}
@@ -367,13 +395,27 @@ func linuxBypassNextHop(routes []netlink.Route, ip net.IP, tunnelIndex int) (net
 	return best.Gw, best.LinkIndex, nil
 }
 
-// isHostRouteTo reports whether dst is exactly ip/32.
+// isHostRouteTo reports whether dst is exactly ip/32 (or ip/128 for IPv6).
 func isHostRouteTo(dst *net.IPNet, ip net.IP) bool {
 	if dst == nil {
 		return false
 	}
 	ones, bits := dst.Mask.Size()
-	return ones == 32 && bits == 32 && dst.IP.Equal(ip)
+	return ones == bits && bits > 0 && dst.IP.Equal(ip)
+}
+
+// parseBypassDestination parses a bypass route destination address,
+// returning it (4 bytes for IPv4), its host prefix length and its netlink
+// address family, or a nil IP if it is not an address.
+func parseBypassDestination(destIP string) (net.IP, int, int) {
+	ip := net.ParseIP(destIP)
+	if ip == nil {
+		return nil, 0, 0
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		return ip4, 32, familyV4
+	}
+	return ip, 128, familyV6
 }
 
 // LinuxRemoveBypassRoute removes a route previously added by
@@ -386,13 +428,13 @@ func LinuxRemoveBypassRoute(destIP string) error {
 		return nil
 	}
 
-	ip := net.ParseIP(destIP)
+	ip, bits, _ := parseBypassDestination(destIP)
 	if ip == nil {
 		return fmt.Errorf("invalid destination address: %s", destIP)
 	}
 
 	route := &netlink.Route{
-		Dst: &net.IPNet{IP: ip, Mask: net.CIDRMask(32, 32)},
+		Dst: &net.IPNet{IP: ip, Mask: net.CIDRMask(bits, bits)},
 	}
 
 	if err := netlink.RouteDel(route); err != nil {
@@ -424,10 +466,11 @@ func DarwinAddBypassRoute(destIP string, tunnelInterface string) error {
 // physical path, adding it if missing and replacing it if it points
 // somewhere else. Returns whether the routing table was changed.
 func darwinEnsureBypassRoute(destIP string, tunnelInterface string) (bool, error) {
-	ip := net.ParseIP(destIP).To4()
+	ip, bits, _ := parseBypassDestination(destIP)
 	if ip == nil {
-		return false, fmt.Errorf("invalid IPv4 destination address: %s", destIP)
+		return false, fmt.Errorf("invalid destination address: %s", destIP)
 	}
+	hostRoute := fmt.Sprintf("%s/%d", destIP, bits)
 
 	current, err := darwinRouteGet(destIP)
 	if err != nil {
@@ -446,7 +489,7 @@ func darwinEnsureBypassRoute(destIP string, tunnelInterface string) (bool, error
 		if iface == current.iface && (gateway == "" || gateway == current.gateway) {
 			return false, nil
 		}
-		if err := DarwinRemoveRoute(destIP + "/32"); err != nil {
+		if err := DarwinRemoveRoute(hostRoute); err != nil {
 			return false, err
 		}
 	} else {
@@ -464,7 +507,7 @@ func darwinEnsureBypassRoute(destIP string, tunnelInterface string) (bool, error
 		}
 	}
 
-	if err := DarwinAddRouteWithSource(destIP+"/32", gateway, iface, ""); err != nil {
+	if err := DarwinAddRouteWithSource(hostRoute, gateway, iface, ""); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -487,14 +530,22 @@ func darwinBypassNextHop(ip net.IP, tunnelInterface string) (gateway, iface stri
 				continue
 			}
 			for _, addr := range addrs {
-				if ipNet, ok := addr.(*net.IPNet); ok && ipNet.IP.To4() != nil && ipNet.Contains(ip) {
+				ipNet, ok := addr.(*net.IPNet)
+				if !ok || (ipNet.IP.To4() != nil) != (ip.To4() != nil) || ipNet.IP.IsLinkLocalUnicast() {
+					continue
+				}
+				if ipNet.Contains(ip) {
 					return "", ifc.Name, nil
 				}
 			}
 		}
 	}
 
-	def, err := darwinRouteGet("default")
+	defaultRoute := "default"
+	if ip.To4() == nil {
+		defaultRoute = "-inet6 default"
+	}
+	def, err := darwinRouteGet(defaultRoute)
 	if err != nil {
 		return "", "", err
 	}
@@ -510,13 +561,14 @@ type darwinRoute struct {
 	flags                             []string
 }
 
-// isStaticHostRouteTo reports whether r is a static /32 route to ip - i.e.
-// one we added, as opposed to an ARP-cloned host entry or a broader route.
+// isStaticHostRouteTo reports whether r is a static host route (/32 or
+// /128) to ip - i.e. one we added, as opposed to an ARP- or NDP-cloned host
+// entry or a broader route.
 func (r darwinRoute) isStaticHostRouteTo(ip net.IP) bool {
 	if !net.ParseIP(r.destination).Equal(ip) {
 		return false
 	}
-	if r.mask != "" && r.mask != "255.255.255.255" {
+	if r.mask != "" && r.mask != "255.255.255.255" && r.mask != "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff" {
 		return false
 	}
 	for _, f := range r.flags {
@@ -528,9 +580,14 @@ func (r darwinRoute) isStaticHostRouteTo(ip net.IP) bool {
 }
 
 // darwinRouteGet returns what `route -n get` reports for destination (an
-// address, or "default").
+// address, "default", or "-inet6 default").
 func darwinRouteGet(destination string) (darwinRoute, error) {
-	cmd := exec.Command("route", "-n", "get", destination)
+	args := []string{"-n", "get"}
+	if isIPv6Destination(destination) {
+		args = append(args, "-inet6")
+	}
+	args = append(args, strings.Fields(destination)...)
+	cmd := exec.Command("route", args...)
 	logger.Debug("Running command: %v", cmd)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -569,7 +626,11 @@ func DarwinRemoveBypassRoute(destIP string) error {
 	if runtime.GOOS != "darwin" {
 		return nil
 	}
-	return DarwinRemoveRoute(destIP + "/32")
+	_, bits, _ := parseBypassDestination(destIP)
+	if bits == 0 {
+		return fmt.Errorf("invalid destination address: %s", destIP)
+	}
+	return DarwinRemoveRoute(fmt.Sprintf("%s/%d", destIP, bits))
 }
 
 // AddGatewayDefaultRoute installs the OS-level "route everything" equivalent
@@ -603,6 +664,36 @@ func RemoveGatewayDefaultRoute(interfaceName string) error {
 	return RemoveRoutes([]string{"0.0.0.0/1", "128.0.0.0/1"}, interfaceName)
 }
 
+// ipv6GatewayRoutes are the two halves of the IPv6 address space installed
+// in place of ::/0, for the same reason AddGatewayDefaultRoute uses
+// 0.0.0.0/1 + 128.0.0.0/1.
+var ipv6GatewayRoutes = []string{"::/1", "8000::/1"}
+
+// AddGatewayDefaultRouteIPv6 is the IPv6 counterpart of
+// AddGatewayDefaultRoute: an IsDefault IPv6 included route in
+// NetworkSettings, and on desktop platforms ::/1 + 8000::/1 on the tunnel.
+// sourceIP is the tunnel's IPv6 address. Link-local and multicast traffic
+// keeps using the physical interface: those routes are per-interface and
+// more specific than either half.
+func AddGatewayDefaultRouteIPv6(interfaceName, sourceIP string) error {
+	AddIPv6IncludedRoute(IPv6Route{DestinationAddress: "::", IsDefault: true})
+
+	if runtime.GOOS == "android" || runtime.GOOS == "ios" {
+		return nil
+	}
+	return AddRoutesWithSource(ipv6GatewayRoutes, interfaceName, sourceIP)
+}
+
+// RemoveGatewayDefaultRouteIPv6 reverses AddGatewayDefaultRouteIPv6.
+func RemoveGatewayDefaultRouteIPv6(interfaceName string) error {
+	RemoveIPv6IncludedRoute(IPv6Route{DestinationAddress: "::", IsDefault: true})
+
+	if runtime.GOOS == "android" || runtime.GOOS == "ios" {
+		return nil
+	}
+	return RemoveRoutes(ipv6GatewayRoutes, interfaceName)
+}
+
 // AddBypassRouteForDestination installs an explicit /32 host route for destIP
 // using whatever gateway/interface the OS routing table currently uses to
 // reach it - i.e. the physical/original path, not the tunnel. It must be
@@ -623,7 +714,7 @@ func RemoveGatewayDefaultRoute(interfaceName string) error {
 // touched on desktop platforms, which have no equivalent of
 // NEIPv4Settings.excludedRoutes/VpnService.Builder.excludeRoute.
 func AddBypassRouteForDestination(destIP string, tunnelInterface string) error {
-	AddIPv4ExcludedRoute(IPv4Route{DestinationAddress: destIP, SubnetMask: "255.255.255.255"})
+	addExcludedHostRoute(destIP)
 
 	switch runtime.GOOS {
 	case "linux":
@@ -634,6 +725,25 @@ func AddBypassRouteForDestination(destIP string, tunnelInterface string) error {
 		return WindowsAddBypassRoute(destIP, tunnelInterface)
 	}
 	return nil
+}
+
+// addExcludedHostRoute records destIP as an excluded host route in
+// NetworkSettings, in the list for its address family.
+func addExcludedHostRoute(destIP string) {
+	if isIPv6Destination(destIP) {
+		AddIPv6ExcludedRoute(IPv6Route{DestinationAddress: destIP, NetworkPrefixLength: 128})
+		return
+	}
+	AddIPv4ExcludedRoute(IPv4Route{DestinationAddress: destIP, SubnetMask: "255.255.255.255"})
+}
+
+// removeExcludedHostRoute reverses addExcludedHostRoute.
+func removeExcludedHostRoute(destIP string) {
+	if isIPv6Destination(destIP) {
+		RemoveIPv6ExcludedRoute(IPv6Route{DestinationAddress: destIP, NetworkPrefixLength: 128})
+		return
+	}
+	RemoveIPv4ExcludedRoute(IPv4Route{DestinationAddress: destIP, SubnetMask: "255.255.255.255"})
 }
 
 // ReconcileBypassRoute makes sure the host route AddBypassRouteForDestination
@@ -676,7 +786,7 @@ func ManagesHostRoutes() bool {
 
 // RemoveBypassRouteForDestination reverses AddBypassRouteForDestination.
 func RemoveBypassRouteForDestination(destIP string) error {
-	RemoveIPv4ExcludedRoute(IPv4Route{DestinationAddress: destIP, SubnetMask: "255.255.255.255"})
+	removeExcludedHostRoute(destIP)
 
 	switch runtime.GOOS {
 	case "linux":
@@ -769,19 +879,42 @@ func AddRouteForNetworkConfig(destination string) error {
 // address used for packets matching the route. This is the same underlying
 // mechanism as `route add -gateway` (see DarwinAddRoute's gateway branch).
 func AddRouteForNetworkConfigWithGateway(destination string, gateway string) error {
+	v4, v6, err := networkConfigRoute(destination, gateway)
+	if err != nil {
+		return err
+	}
+	if v6 != nil {
+		AddIPv6IncludedRoute(*v6)
+	} else {
+		AddIPv4IncludedRoute(*v4)
+	}
+	return nil
+}
+
+// networkConfigRoute builds the NetworkSettings included route for a
+// destination CIDR, IPv4 or IPv6 by its family. gateway is dropped when it is
+// of the other family (the IPv4 tunnel address passed for every route).
+func networkConfigRoute(destination string, gateway string) (*IPv4Route, *IPv6Route, error) {
 	// Parse the subnet to extract IP and mask
 	_, ipNet, err := net.ParseCIDR(destination)
 	if err != nil {
-		return fmt.Errorf("failed to parse subnet %s: %v", destination, err)
+		return nil, nil, fmt.Errorf("failed to parse subnet %s: %v", destination, err)
+	}
+	gateway = sourceForDestination(destination, gateway)
+
+	if ipNet.IP.To4() == nil {
+		prefixLength, _ := ipNet.Mask.Size()
+		return nil, &IPv6Route{
+			DestinationAddress:  ipNet.IP.String(),
+			NetworkPrefixLength: prefixLength,
+			GatewayAddress:      gateway,
+			IsDefault:           prefixLength == 0,
+		}, nil
 	}
 
 	// Convert CIDR mask to dotted decimal format (e.g., 255.255.255.0)
 	mask := net.IP(ipNet.Mask).String()
-	destinationAddress := ipNet.IP.String()
-
-	AddIPv4IncludedRoute(IPv4Route{DestinationAddress: destinationAddress, SubnetMask: mask, GatewayAddress: gateway})
-
-	return nil
+	return &IPv4Route{DestinationAddress: ipNet.IP.String(), SubnetMask: mask, GatewayAddress: gateway}, nil, nil
 }
 
 func RemoveRouteForNetworkConfig(destination string) error {
@@ -794,18 +927,15 @@ func RemoveRouteForNetworkConfig(destination string) error {
 // matches by full struct equality, so a mismatched gateway means the entry is
 // silently never found/removed.
 func RemoveRouteForNetworkConfigWithGateway(destination string, gateway string) error {
-	// Parse the subnet to extract IP and mask
-	_, ipNet, err := net.ParseCIDR(destination)
+	v4, v6, err := networkConfigRoute(destination, gateway)
 	if err != nil {
-		return fmt.Errorf("failed to parse subnet %s: %v", destination, err)
+		return err
 	}
-
-	// Convert CIDR mask to dotted decimal format (e.g., 255.255.255.0)
-	mask := net.IP(ipNet.Mask).String()
-	destinationAddress := ipNet.IP.String()
-
-	RemoveIPv4IncludedRoute(IPv4Route{DestinationAddress: destinationAddress, SubnetMask: mask, GatewayAddress: gateway})
-
+	if v6 != nil {
+		RemoveIPv6IncludedRoute(*v6)
+	} else {
+		RemoveIPv4IncludedRoute(*v4)
+	}
 	return nil
 }
 
