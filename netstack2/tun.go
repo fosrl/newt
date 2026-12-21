@@ -346,6 +346,44 @@ func (net *Net) ListenTCP(addr *net.TCPAddr) (*gonet.TCPListener, error) {
 	return net.ListenTCPAddrPort(netip.AddrPortFrom(ip, uint16(addr.Port)))
 }
 
+// listenBacklog matches the backlog gonet.ListenTCP uses (its maxListenBacklog).
+const listenBacklog = 4096
+
+// ListenTCPReusableAddrPort is like ListenTCPAddrPort but sets SO_REUSEADDR on
+// the listening endpoint before binding. Accepted connections inherit the
+// listener's port flags, so without this a port stays unbindable for as long as
+// any connection accepted on it is still open. With it, the port can be rebound
+// immediately after the listener is closed, matching Linux semantics.
+func (net *Net) ListenTCPReusableAddrPort(addr netip.AddrPort) (*gonet.TCPListener, error) {
+	fa, pn := convertToFullAddr(addr)
+
+	var wq waiter.Queue
+	ep, err := net.stack.NewEndpoint(tcp.ProtocolNumber, pn, &wq)
+	if err != nil {
+		return nil, errors.New(err.String())
+	}
+	ep.SocketOptions().SetReuseAddress(true)
+
+	if err := ep.Bind(fa); err != nil {
+		ep.Close()
+		return nil, fmt.Errorf("bind tcp %s: %s", addr, err.String())
+	}
+	if err := ep.Listen(listenBacklog); err != nil {
+		ep.Close()
+		return nil, fmt.Errorf("listen tcp %s: %s", addr, err.String())
+	}
+	return gonet.NewTCPListener(net.stack, &wq, ep), nil
+}
+
+// ListenTCPReusable is the *net.TCPAddr form of ListenTCPReusableAddrPort.
+func (net *Net) ListenTCPReusable(addr *net.TCPAddr) (*gonet.TCPListener, error) {
+	if addr == nil {
+		return net.ListenTCPReusableAddrPort(netip.AddrPort{})
+	}
+	ip, _ := netip.AddrFromSlice(addr.IP)
+	return net.ListenTCPReusableAddrPort(netip.AddrPortFrom(ip, uint16(addr.Port)))
+}
+
 func (net *Net) DialUDPAddrPort(laddr, raddr netip.AddrPort) (*gonet.UDPConn, error) {
 	var lfa, rfa *tcpip.FullAddress
 	var pn tcpip.NetworkProtocolNumber
