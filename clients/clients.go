@@ -34,7 +34,10 @@ import (
 )
 
 type WgConfig struct {
-	IpAddress        string                     `json:"ipAddress"`
+	IpAddress string `json:"ipAddress"`
+	// IPv6Address is the site's IPv6 address on the clients' tunnel, sent
+	// by servers that support IPv6 over the tunnel. Optional.
+	IPv6Address      string                     `json:"ipv6Address,omitempty"`
 	Peers            []Peer                     `json:"peers"`
 	Targets          []Target                   `json:"targets"`
 	Certs            []CertData                 `json:"certs"`
@@ -899,6 +902,19 @@ func (s *WireGuardService) ensureWireguardInterface(wgconfig WgConfig) error {
 		return err
 	}
 
+	// The IPv6 address is optional: without it (an older server, or one
+	// with IPv6 over the tunnel turned off) the site is IPv4-only on the
+	// tunnel as before. IPv6 resources are proxied either way.
+	var interfaceAddressV6 string
+	var tunnelIPv6 netip.Addr
+	if wgconfig.IPv6Address != "" {
+		if a, ip, err := normalizeInterfaceAddress(wgconfig.IPv6Address); err != nil || !ip.Is6() {
+			logger.Warn("Ignoring invalid tunnel IPv6 address %q", wgconfig.IPv6Address)
+		} else {
+			interfaceAddressV6, tunnelIPv6 = a, ip
+		}
+	}
+
 	if s.useNativeInterface {
 		// Create native TUN device
 		var interfaceName = s.interfaceName
@@ -977,6 +993,14 @@ func (s *WireGuardService) ensureWireguardInterface(wgconfig WgConfig) error {
 			s.mu.Unlock()
 			return fmt.Errorf("failed to configure interface: %v", err)
 		}
+		// Clients reach IPv6 resources through the host's own IPv6
+		// forwarding, which needs the route to their tunnel addresses that
+		// this address's prefix provides.
+		if interfaceAddressV6 != "" {
+			if err := network.AddSecondaryAddress(interfaceName, interfaceAddressV6); err != nil {
+				logger.Warn("Failed to add IPv6 address %s to %s, clients will not reach IPv6 resources: %v", interfaceAddressV6, interfaceName, err)
+			}
+		}
 
 		s.wgTesterServer = wgtester.NewServer("0.0.0.0", s.Port, s.newtId) // TODO: maybe make this the same ip of the wg server?
 		err = s.wgTesterServer.Start()
@@ -991,8 +1015,12 @@ func (s *WireGuardService) ensureWireguardInterface(wgconfig WgConfig) error {
 	}
 
 	// Create TUN device and network stack using netstack
+	localAddresses := []netip.Addr{tunnelIP}
+	if tunnelIPv6.IsValid() {
+		localAddresses = append(localAddresses, tunnelIPv6)
+	}
 	s.tun, s.tnet, err = netstack2.CreateNetTUNWithOptions(
-		[]netip.Addr{tunnelIP},
+		localAddresses,
 		s.dns,
 		s.mtu,
 		netstack2.NetTunOptions{

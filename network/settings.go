@@ -3,6 +3,7 @@ package network
 import (
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"sync"
 
 	"github.com/fosrl/newt/logger"
@@ -226,6 +227,114 @@ func SetIPv6Settings(addresses []string, networkPrefixes []string) {
 	networkSettings.IPv6NetworkPrefixes = networkPrefixes
 	incrementor++
 	logger.Info("Set IPv6 addresses: %v, network prefixes: %v", addresses, networkPrefixes)
+}
+
+// AddIPv6Address appends an IPv6 address and its network prefix length to
+// the tunnel's network settings, the IPv6 counterpart of AddIPv4Address. It
+// needs no primary IPv4 address first: the IPv6 settings are a separate list
+// on every platform that reads them. A duplicate address is ignored.
+func AddIPv6Address(address string, prefixLength int) {
+	networkSettingsMutex.Lock()
+	defer networkSettingsMutex.Unlock()
+
+	for _, a := range networkSettings.IPv6Addresses {
+		if a == address {
+			logger.Info("IPv6 address already exists: %s", address)
+			return
+		}
+	}
+
+	networkSettings.IPv6Addresses = append(networkSettings.IPv6Addresses, address)
+	networkSettings.IPv6NetworkPrefixes = append(networkSettings.IPv6NetworkPrefixes, strconv.Itoa(prefixLength))
+	incrementor++
+	logger.Info("Added IPv6 address: %s/%d", address, prefixLength)
+}
+
+// RemoveIPv6Address removes an address added with AddIPv6Address.
+func RemoveIPv6Address(address string) {
+	networkSettingsMutex.Lock()
+	defer networkSettingsMutex.Unlock()
+
+	for i, a := range networkSettings.IPv6Addresses {
+		if a == address {
+			networkSettings.IPv6Addresses = append(networkSettings.IPv6Addresses[:i], networkSettings.IPv6Addresses[i+1:]...)
+			if i < len(networkSettings.IPv6NetworkPrefixes) {
+				networkSettings.IPv6NetworkPrefixes = append(networkSettings.IPv6NetworkPrefixes[:i], networkSettings.IPv6NetworkPrefixes[i+1:]...)
+			}
+			incrementor++
+			logger.Info("Removed IPv6 address: %s", address)
+			return
+		}
+	}
+	logger.Info("IPv6 address not found for removal: %s", address)
+}
+
+// AddIPv6IncludedRoute is the IPv6 counterpart of AddIPv4IncludedRoute.
+func AddIPv6IncludedRoute(route IPv6Route) {
+	networkSettingsMutex.Lock()
+	defer networkSettingsMutex.Unlock()
+
+	for _, r := range networkSettings.IPv6IncludedRoutes {
+		if r == route {
+			logger.Info("IPv6 included route already exists: %+v", route)
+			return
+		}
+	}
+
+	networkSettings.IPv6IncludedRoutes = append(networkSettings.IPv6IncludedRoutes, route)
+	incrementor++
+	logger.Info("Added IPv6 included route: %+v", route)
+}
+
+// RemoveIPv6IncludedRoute reverses AddIPv6IncludedRoute.
+func RemoveIPv6IncludedRoute(route IPv6Route) {
+	networkSettingsMutex.Lock()
+	defer networkSettingsMutex.Unlock()
+
+	routes := networkSettings.IPv6IncludedRoutes
+	for i, r := range routes {
+		if r == route {
+			networkSettings.IPv6IncludedRoutes = append(routes[:i], routes[i+1:]...)
+			incrementor++
+			logger.Info("Removed IPv6 included route: %+v", route)
+			return
+		}
+	}
+	logger.Info("IPv6 included route not found for removal: %+v", route)
+}
+
+// AddIPv6ExcludedRoute is the IPv6 counterpart of AddIPv4ExcludedRoute.
+func AddIPv6ExcludedRoute(route IPv6Route) {
+	networkSettingsMutex.Lock()
+	defer networkSettingsMutex.Unlock()
+
+	for _, r := range networkSettings.IPv6ExcludedRoutes {
+		if r == route {
+			logger.Info("IPv6 excluded route already exists: %+v", route)
+			return
+		}
+	}
+
+	networkSettings.IPv6ExcludedRoutes = append(networkSettings.IPv6ExcludedRoutes, route)
+	incrementor++
+	logger.Info("Added IPv6 excluded route: %+v", route)
+}
+
+// RemoveIPv6ExcludedRoute reverses AddIPv6ExcludedRoute.
+func RemoveIPv6ExcludedRoute(route IPv6Route) {
+	networkSettingsMutex.Lock()
+	defer networkSettingsMutex.Unlock()
+
+	routes := networkSettings.IPv6ExcludedRoutes
+	for i, r := range routes {
+		if r == route {
+			networkSettings.IPv6ExcludedRoutes = append(routes[:i], routes[i+1:]...)
+			incrementor++
+			logger.Info("Removed IPv6 excluded route: %+v", route)
+			return
+		}
+	}
+	logger.Info("IPv6 excluded route not found for removal: %+v", route)
 }
 
 // SetIPv6IncludedRoutes sets the included IPv6 routes

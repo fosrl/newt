@@ -2,17 +2,19 @@ package netstack2
 
 import (
 	"context"
-	"fmt"
 	"io"
 	"net"
 	"net/netip"
 	"os/exec"
+	"runtime"
+	"strconv"
 	"sync"
 	"time"
 
 	"github.com/fosrl/newt/logger"
 	"golang.org/x/net/icmp"
 	"golang.org/x/net/ipv4"
+	"golang.org/x/net/ipv6"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
 	"gvisor.dev/gvisor/pkg/tcpip/checksum"
@@ -184,7 +186,7 @@ func (h *TCPHandler) handleTCPConn(netstackConn *gonet.TCPConn, id stack.Transpo
 		}
 	}
 
-	targetAddr := fmt.Sprintf("%s:%d", actualDstIP, dstPort)
+	targetAddr := net.JoinHostPort(actualDstIP, strconv.Itoa(int(dstPort)))
 
 	// Look up resource ID and start access session if applicable
 	var accessSessionID string
@@ -192,7 +194,7 @@ func (h *TCPHandler) handleTCPConn(netstackConn *gonet.TCPConn, id stack.Transpo
 		resourceId := h.proxyHandler.LookupResourceId(srcIP, dstIP, dstPort, uint8(tcp.ProtocolNumber))
 		if resourceId != 0 {
 			if al := h.proxyHandler.GetAccessLogger(); al != nil {
-				srcAddr := fmt.Sprintf("%s:%d", srcIP, srcPort)
+				srcAddr := net.JoinHostPort(srcIP, strconv.Itoa(int(srcPort)))
 				accessSessionID = al.StartTCPSession(resourceId, srcAddr, targetAddr)
 			}
 		}
@@ -346,7 +348,7 @@ func (h *UDPHandler) handleUDPConn(netstackConn *gonet.UDPConn, id stack.Transpo
 		}
 	}
 
-	targetAddr := fmt.Sprintf("%s:%d", actualDstIP, dstPort)
+	targetAddr := net.JoinHostPort(actualDstIP, strconv.Itoa(int(dstPort)))
 
 	// Look up resource ID and start access session if applicable
 	var accessSessionID string
@@ -354,7 +356,7 @@ func (h *UDPHandler) handleUDPConn(netstackConn *gonet.UDPConn, id stack.Transpo
 		resourceId := h.proxyHandler.LookupResourceId(srcIP, dstIP, dstPort, uint8(udp.ProtocolNumber))
 		if resourceId != 0 {
 			if al := h.proxyHandler.GetAccessLogger(); al != nil {
-				srcAddr := fmt.Sprintf("%s:%d", srcIP, srcPort)
+				srcAddr := net.JoinHostPort(srcIP, strconv.Itoa(int(srcPort)))
 				accessSessionID = al.TrackUDPSession(resourceId, srcAddr, targetAddr)
 			}
 		}
@@ -377,7 +379,7 @@ func (h *UDPHandler) handleUDPConn(netstackConn *gonet.UDPConn, id stack.Transpo
 	}
 
 	// Resolve client address (for sending responses back)
-	clientAddr, err := net.ResolveUDPAddr("udp", fmt.Sprintf("%s:%d", srcIP, srcPort))
+	clientAddr, err := net.ResolveUDPAddr("udp", net.JoinHostPort(srcIP, strconv.Itoa(int(srcPort))))
 	if err != nil {
 		logger.Info("UDP Forwarder: Failed to resolve client %s:%d: %v", srcIP, srcPort, err)
 		return
@@ -458,7 +460,9 @@ func copyPacketData(dst, src net.PacketConn, to net.Addr, timeout time.Duration)
 	}
 }
 
-// InstallICMPHandler installs the ICMP handler on the stack
+// InstallICMPHandler installs the ICMP handler on the stack. Only ICMPv4
+// arrives this way: ICMPv6 echo requests are handed to handleICMPv6Echo
+// before they reach the stack (see ProxyHandler.injectOrProxyEcho).
 func (h *ICMPHandler) InstallICMPHandler() error {
 	h.stack.SetTransportProtocolHandler(header.ICMPv4ProtocolNumber, h.handleICMPPacket)
 	logger.Debug("ICMP Handler: Installed ICMP protocol handler")
@@ -532,12 +536,40 @@ func (h *ICMPHandler) handleICMPPacket(id stack.TransportEndpointID, pkt *stack.
 	return true
 }
 
+// handleICMPv6Echo proxies an ICMPv6 echo request from src to dst that
+// matched a subnet rule. It is the IPv6 counterpart of handleICMPPacket, but
+// is called by ProxyHandler.HandleIncomingPacket directly rather than by the
+// proxy stack, which would answer the request itself. As for IPv4, dst is the
+// address the client pinged, and the target actually pinged comes from the
+// rewrite table.
+func (h *ICMPHandler) handleICMPv6Echo(src, dst netip.Addr, icmpHdr header.ICMPv6) bool {
+	if h.proxyHandler == nil || len(icmpHdr) < header.ICMPv6EchoMinimumSize {
+		return false
+	}
+
+	srcIP := src.String()
+	dstIP := dst.String()
+	ident, seq := icmpHdr.Ident(), icmpHdr.Sequence()
+
+	logger.Info("ICMP Handler: IPv6 Echo Request from %s to %s (ident=%d, seq=%d)", srcIP, dstIP, ident, seq)
+
+	actualDstIP := dstIP
+	if rewrittenAddr, ok := h.proxyHandler.LookupDestinationRewrite(srcIP, dstIP, 0, uint8(header.ICMPv6ProtocolNumber)); ok {
+		actualDstIP = rewrittenAddr.String()
+		logger.Info("ICMP Handler: Using rewritten destination %s (original: %s)", actualDstIP, dstIP)
+	}
+
+	payload := append([]byte(nil), icmpHdr[header.ICMPv6EchoMinimumSize:]...)
+	go h.proxyPing(srcIP, dstIP, actualDstIP, ident, seq, payload)
+	return true
+}
+
 // proxyPing sends a ping to the actual destination and injects the reply back
 func (h *ICMPHandler) proxyPing(srcIP, originalDstIP, actualDstIP string, ident, seq uint16, payload []byte) {
 	logger.Debug("ICMP Handler: Proxying ping from %s to %s (actual: %s), ident=%d, seq=%d",
 		srcIP, originalDstIP, actualDstIP, ident, seq)
 
-	// Try three methods in order: ip4:icmp -> udp4 -> ping command
+	// Try three methods in order: raw ICMP -> unprivileged ICMP -> ping command
 	// Track which method succeeded so we can handle identifier matching correctly
 	method, success := h.tryICMPMethods(actualDstIP, ident, seq, payload)
 
@@ -552,6 +584,42 @@ func (h *ICMPHandler) proxyPing(srcIP, originalDstIP, actualDstIP string, ident,
 	// Build the reply packet to inject back into the netstack
 	// The reply should appear to come from the original destination (before rewrite)
 	h.injectICMPReply(srcIP, originalDstIP, ident, seq, payload)
+}
+
+// icmpFamily describes how to ping a target of one address family.
+type icmpFamily struct {
+	rawNetwork, rawAddr       string // icmp.ListenPacket arguments for a raw socket
+	unprivNetwork, unprivAddr string // and for an unprivileged (datagram) socket
+	resolveNetwork            string // net.ResolveIPAddr network
+	protocol                  int    // IANA protocol number for icmp.ParseMessage
+	echo, echoReply           icmp.Type
+}
+
+var (
+	icmpFamilyV4 = icmpFamily{
+		rawNetwork: "ip4:icmp", rawAddr: "0.0.0.0",
+		unprivNetwork: "udp4", unprivAddr: "0.0.0.0",
+		resolveNetwork: "ip4",
+		protocol:       1,
+		echo:           ipv4.ICMPTypeEcho,
+		echoReply:      ipv4.ICMPTypeEchoReply,
+	}
+	icmpFamilyV6 = icmpFamily{
+		rawNetwork: "ip6:ipv6-icmp", rawAddr: "::",
+		unprivNetwork: "udp6", unprivAddr: "::",
+		resolveNetwork: "ip6",
+		protocol:       58,
+		echo:           ipv6.ICMPTypeEchoRequest,
+		echoReply:      ipv6.ICMPTypeEchoReply,
+	}
+)
+
+// icmpFamilyFor returns how to ping ip, by its address family.
+func icmpFamilyFor(ip string) icmpFamily {
+	if addr, err := netip.ParseAddr(ip); err == nil && addr.Unmap().Is6() {
+		return icmpFamilyV6
+	}
+	return icmpFamilyV4
 }
 
 // tryICMPMethods tries all available ICMP methods in order
@@ -570,7 +638,8 @@ func (h *ICMPHandler) tryICMPMethods(actualDstIP string, ident, seq uint16, payl
 
 // tryRawICMP attempts to ping using raw ICMP sockets (requires CAP_NET_RAW or root)
 func (h *ICMPHandler) tryRawICMP(actualDstIP string, ident, seq uint16, payload []byte, ignoreIdent bool) bool {
-	conn, err := icmp.ListenPacket("ip4:icmp", "0.0.0.0")
+	fam := icmpFamilyFor(actualDstIP)
+	conn, err := icmp.ListenPacket(fam.rawNetwork, fam.rawAddr)
 	if err != nil {
 		logger.Debug("ICMP Handler: Raw ICMP socket not available: %v", err)
 		return false
@@ -578,12 +647,13 @@ func (h *ICMPHandler) tryRawICMP(actualDstIP string, ident, seq uint16, payload 
 	defer conn.Close()
 
 	logger.Debug("ICMP Handler: Using raw ICMP socket")
-	return h.sendAndReceiveICMP(conn, actualDstIP, ident, seq, payload, false, ignoreIdent)
+	return h.sendAndReceiveICMP(conn, fam, actualDstIP, ident, seq, payload, false, ignoreIdent)
 }
 
 // tryUnprivilegedICMP attempts to ping using unprivileged ICMP (requires ping_group_range configured)
 func (h *ICMPHandler) tryUnprivilegedICMP(actualDstIP string, ident, seq uint16, payload []byte) bool {
-	conn, err := icmp.ListenPacket("udp4", "0.0.0.0")
+	fam := icmpFamilyFor(actualDstIP)
+	conn, err := icmp.ListenPacket(fam.unprivNetwork, fam.unprivAddr)
 	if err != nil {
 		logger.Debug("ICMP Handler: Unprivileged ICMP socket not available: %v", err)
 		return false
@@ -592,14 +662,15 @@ func (h *ICMPHandler) tryUnprivilegedICMP(actualDstIP string, ident, seq uint16,
 
 	logger.Debug("ICMP Handler: Using unprivileged ICMP socket")
 	// Unprivileged ICMP doesn't let us control the identifier, so we ignore it in matching
-	return h.sendAndReceiveICMP(conn, actualDstIP, ident, seq, payload, true, true)
+	return h.sendAndReceiveICMP(conn, fam, actualDstIP, ident, seq, payload, true, true)
 }
 
 // sendAndReceiveICMP sends an ICMP echo request and waits for the reply
-func (h *ICMPHandler) sendAndReceiveICMP(conn *icmp.PacketConn, actualDstIP string, ident, seq uint16, payload []byte, isUnprivileged bool, ignoreIdent bool) bool {
-	// Build the ICMP echo request message
+func (h *ICMPHandler) sendAndReceiveICMP(conn *icmp.PacketConn, fam icmpFamily, actualDstIP string, ident, seq uint16, payload []byte, isUnprivileged bool, ignoreIdent bool) bool {
+	// Build the ICMP echo request message. For ICMPv6 the kernel fills in
+	// the checksum, which covers a pseudo header Marshal has no addresses for.
 	echoMsg := &icmp.Message{
-		Type: ipv4.ICMPTypeEcho,
+		Type: fam.echo,
 		Code: 0,
 		Body: &icmp.Echo{
 			ID:   int(ident),
@@ -624,7 +695,7 @@ func (h *ICMPHandler) sendAndReceiveICMP(conn *icmp.PacketConn, actualDstIP stri
 		_, writeErr = conn.WriteTo(msgBytes, udpAddr)
 	} else {
 		// For raw ICMP, use IP addressing
-		dst, err := net.ResolveIPAddr("ip4", actualDstIP)
+		dst, err := net.ResolveIPAddr(fam.resolveNetwork, actualDstIP)
 		if err != nil {
 			logger.Debug("ICMP Handler: Failed to resolve destination %s: %v", actualDstIP, err)
 			return false
@@ -654,14 +725,14 @@ func (h *ICMPHandler) sendAndReceiveICMP(conn *icmp.PacketConn, actualDstIP stri
 		logger.Debug("ICMP Handler: Received %d bytes from %s", n, peer.String())
 
 		// Parse the reply
-		replyMsg, err := icmp.ParseMessage(1, replyBuf[:n])
+		replyMsg, err := icmp.ParseMessage(fam.protocol, replyBuf[:n])
 		if err != nil {
 			logger.Debug("ICMP Handler: Failed to parse ICMP message: %v", err)
 			continue
 		}
 
-		// Check if it's an echo reply (type 0), not an echo request (type 8)
-		if replyMsg.Type != ipv4.ICMPTypeEchoReply {
+		// Check it's an echo reply, not an echo request (or other ICMP traffic)
+		if replyMsg.Type != fam.echoReply {
 			logger.Debug("ICMP Handler: Received non-echo-reply type: %v, continuing to wait", replyMsg.Type)
 			continue
 		}
@@ -690,7 +761,7 @@ func (h *ICMPHandler) sendAndReceiveICMP(conn *icmp.PacketConn, actualDstIP stri
 	}
 }
 
-// tryPingCommand attempts to ping using the system ping command (always works, but less control)
+// tryPingCommand attempts to use the system ping command (always works, but less control)
 func (h *ICMPHandler) tryPingCommand(actualDstIP string, ident, seq uint16, payload []byte) bool {
 	logger.Debug("ICMP Handler: Attempting to use system ping command")
 
@@ -701,7 +772,13 @@ func (h *ICMPHandler) tryPingCommand(actualDstIP string, ident, seq uint16, payl
 	// -c 1: count = 1 packet
 	// -W 5: timeout = 5 seconds
 	// -q: quiet output (just summary)
-	cmd := exec.CommandContext(ctx, "ping", "-c", "1", "-W", "5", "-q", actualDstIP)
+	// iputils and busybox ping pick the family from the address; macOS and
+	// the BSDs need ping6 for IPv6.
+	pingCmd := "ping"
+	if icmpFamilyFor(actualDstIP).protocol == 58 && (runtime.GOOS == "darwin" || runtime.GOOS == "freebsd") {
+		pingCmd = "ping6"
+	}
+	cmd := exec.CommandContext(ctx, pingCmd, "-c", "1", "-W", "5", "-q", actualDstIP)
 	output, err := cmd.CombinedOutput()
 
 	if err != nil {
@@ -713,7 +790,9 @@ func (h *ICMPHandler) tryPingCommand(actualDstIP string, ident, seq uint16, payl
 	return true
 }
 
-// injectICMPReply creates an ICMP echo reply packet and queues it to be sent back through the tunnel
+// injectICMPReply creates an ICMP echo reply packet from srcIP (the address
+// the client pinged) to dstIP (the client), of their address family, and
+// queues it to be sent back through the tunnel
 func (h *ICMPHandler) injectICMPReply(dstIP, srcIP string, ident, seq uint16, payload []byte) {
 	logger.Debug("ICMP Handler: Creating reply from %s to %s (ident=%d, seq=%d)",
 		srcIP, dstIP, ident, seq)
@@ -730,41 +809,14 @@ func (h *ICMPHandler) injectICMPReply(dstIP, srcIP string, ident, seq uint16, pa
 		return
 	}
 
-	// Calculate total packet size
-	ipHeaderLen := header.IPv4MinimumSize
-	icmpHeaderLen := header.ICMPv4MinimumSize
-	totalLen := ipHeaderLen + icmpHeaderLen + len(payload)
+	var pkt []byte
+	if srcAddr.Unmap().Is4() {
+		pkt = buildICMPv4EchoReply(srcAddr.Unmap(), dstAddr.Unmap(), ident, seq, payload)
+	} else {
+		pkt = buildICMPv6EchoReply(srcAddr, dstAddr, ident, seq, payload)
+	}
 
-	// Create the packet buffer
-	pkt := make([]byte, totalLen)
-
-	// Build IPv4 header
-	ipHdr := header.IPv4(pkt[:ipHeaderLen])
-	ipHdr.Encode(&header.IPv4Fields{
-		TotalLength: uint16(totalLen),
-		TTL:         64,
-		Protocol:    uint8(header.ICMPv4ProtocolNumber),
-		SrcAddr:     tcpip.AddrFrom4(srcAddr.As4()),
-		DstAddr:     tcpip.AddrFrom4(dstAddr.As4()),
-	})
-	ipHdr.SetChecksum(^ipHdr.CalculateChecksum())
-
-	// Build ICMP header
-	icmpHdr := header.ICMPv4(pkt[ipHeaderLen : ipHeaderLen+icmpHeaderLen])
-	icmpHdr.SetType(header.ICMPv4EchoReply)
-	icmpHdr.SetCode(0)
-	icmpHdr.SetIdent(ident)
-	icmpHdr.SetSequence(seq)
-
-	// Copy payload
-	copy(pkt[ipHeaderLen+icmpHeaderLen:], payload)
-
-	// Calculate ICMP checksum (covers ICMP header + payload)
-	icmpHdr.SetChecksum(0)
-	icmpData := pkt[ipHeaderLen:]
-	icmpHdr.SetChecksum(^checksum.Checksum(icmpData, 0))
-
-	logger.Debug("ICMP Handler: Built reply packet, total length=%d", totalLen)
+	logger.Debug("ICMP Handler: Built reply packet, total length=%d", len(pkt))
 
 	// Queue the packet to be sent back through the tunnel
 	if h.proxyHandler != nil {
@@ -776,4 +828,78 @@ func (h *ICMPHandler) injectICMPReply(dstIP, srcIP string, ident, seq uint16, pa
 	} else {
 		logger.Info("ICMP Handler: Cannot queue reply - proxy handler not available")
 	}
+}
+
+// buildICMPv4EchoReply builds an IPv4 ICMP echo reply packet from src to dst.
+func buildICMPv4EchoReply(src, dst netip.Addr, ident, seq uint16, payload []byte) []byte {
+	ipHeaderLen := header.IPv4MinimumSize
+	icmpHeaderLen := header.ICMPv4MinimumSize
+	totalLen := ipHeaderLen + icmpHeaderLen + len(payload)
+
+	pkt := make([]byte, totalLen)
+
+	ipHdr := header.IPv4(pkt[:ipHeaderLen])
+	ipHdr.Encode(&header.IPv4Fields{
+		TotalLength: uint16(totalLen),
+		TTL:         64,
+		Protocol:    uint8(header.ICMPv4ProtocolNumber),
+		SrcAddr:     tcpip.AddrFrom4(src.As4()),
+		DstAddr:     tcpip.AddrFrom4(dst.As4()),
+	})
+	ipHdr.SetChecksum(^ipHdr.CalculateChecksum())
+
+	icmpHdr := header.ICMPv4(pkt[ipHeaderLen : ipHeaderLen+icmpHeaderLen])
+	icmpHdr.SetType(header.ICMPv4EchoReply)
+	icmpHdr.SetCode(0)
+	icmpHdr.SetIdent(ident)
+	icmpHdr.SetSequence(seq)
+
+	copy(pkt[ipHeaderLen+icmpHeaderLen:], payload)
+
+	// The ICMP checksum covers the ICMP header and payload
+	icmpHdr.SetChecksum(0)
+	icmpHdr.SetChecksum(^checksum.Checksum(pkt[ipHeaderLen:], 0))
+
+	return pkt
+}
+
+// buildICMPv6EchoReply builds an IPv6 ICMPv6 echo reply packet from src to
+// dst.
+func buildICMPv6EchoReply(src, dst netip.Addr, ident, seq uint16, payload []byte) []byte {
+	ipHeaderLen := header.IPv6MinimumSize
+	icmpHeaderLen := header.ICMPv6EchoMinimumSize
+	payloadLen := icmpHeaderLen + len(payload)
+
+	pkt := make([]byte, ipHeaderLen+payloadLen)
+
+	srcAddr := tcpip.AddrFrom16(src.As16())
+	dstAddr := tcpip.AddrFrom16(dst.As16())
+
+	header.IPv6(pkt[:ipHeaderLen]).Encode(&header.IPv6Fields{
+		PayloadLength:     uint16(payloadLen),
+		TransportProtocol: header.ICMPv6ProtocolNumber,
+		HopLimit:          64,
+		SrcAddr:           srcAddr,
+		DstAddr:           dstAddr,
+	})
+
+	icmpHdr := header.ICMPv6(pkt[ipHeaderLen : ipHeaderLen+icmpHeaderLen])
+	icmpHdr.SetType(header.ICMPv6EchoReply)
+	icmpHdr.SetCode(0)
+	icmpHdr.SetIdent(ident)
+	icmpHdr.SetSequence(seq)
+
+	copy(pkt[ipHeaderLen+icmpHeaderLen:], payload)
+
+	// Unlike ICMPv4, the ICMPv6 checksum includes the IPv6 pseudo header
+	icmpHdr.SetChecksum(0)
+	icmpHdr.SetChecksum(header.ICMPv6Checksum(header.ICMPv6ChecksumParams{
+		Header:      icmpHdr,
+		Src:         srcAddr,
+		Dst:         dstAddr,
+		PayloadCsum: checksum.Checksum(payload, 0),
+		PayloadLen:  len(payload),
+	}))
+
+	return pkt
 }

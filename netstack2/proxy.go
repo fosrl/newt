@@ -12,7 +12,6 @@ import (
 	"github.com/fosrl/newt/logger"
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
-	"gvisor.dev/gvisor/pkg/tcpip/checksum"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
@@ -514,24 +513,40 @@ func (p *ProxyHandler) resolveRewriteAddress(rule *SubnetRule, dst netip.Addr) (
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	ips, err := net.DefaultResolver.LookupIP(ctx, "ip4", rewriteTo)
+	addrs, err := net.DefaultResolver.LookupNetIP(ctx, "ip", rewriteTo)
 	if err != nil {
 		return netip.Addr{}, fmt.Errorf("failed to resolve domain %s: %w", rewriteTo, err)
 	}
 
-	if len(ips) == 0 {
+	addr, ok := pickRewriteAddress(addrs, dst)
+	if !ok {
 		return netip.Addr{}, fmt.Errorf("no IP addresses found for domain %s", rewriteTo)
 	}
+	logger.Debug("Resolved %s to %s", rewriteTo, addr)
+	return addr, nil
+}
 
-	// Use the first resolved IP address
-	ip := ips[0]
-	if ip4 := ip.To4(); ip4 != nil {
-		addr := netip.AddrFrom4([4]byte{ip4[0], ip4[1], ip4[2], ip4[3]})
-		logger.Debug("Resolved %s to %s", rewriteTo, addr)
-		return addr, nil
+// pickRewriteAddress picks which of a domain's addresses to send a packet
+// addressed to dst to. An address of dst's own family comes first, since
+// only that one can be written into the packet; failing that, the first
+// address of the other family is used, and the TCP/UDP/ICMP handlers dial it
+// from the rewrite table (an IPv4 alias for an IPv6-only host, or the other
+// way round).
+func pickRewriteAddress(addrs []netip.Addr, dst netip.Addr) (netip.Addr, bool) {
+	var other netip.Addr
+	for _, a := range addrs {
+		a = a.Unmap()
+		if !a.IsValid() {
+			continue
+		}
+		if a.Is4() == dst.Unmap().Is4() {
+			return a, true
+		}
+		if !other.IsValid() {
+			other = a
+		}
 	}
-
-	return netip.Addr{}, fmt.Errorf("no IPv4 address found for domain %s", rewriteTo)
+	return other, other.IsValid()
 }
 
 // Initialize sets up the promiscuous NIC with the netTun's notification system
@@ -565,9 +580,14 @@ func (p *ProxyHandler) Initialize(notifiable channel.Notification) error {
 		return fmt.Errorf("SetSpoofing: %v", tcpipErr)
 	}
 
-	// Add default route
+	// Add default routes, so replies can be sent to clients of either
+	// address family
 	p.proxyStack.AddRoute(tcpip.Route{
 		Destination: header.IPv4EmptySubnet,
+		NIC:         1,
+	})
+	p.proxyStack.AddRoute(tcpip.Route{
+		Destination: header.IPv6EmptySubnet,
 		NIC:         1,
 	})
 
@@ -594,330 +614,210 @@ func (p *ProxyHandler) HandleIncomingPacket(packet []byte) bool {
 		return false
 	}
 
-	// Check minimum packet size
-	if len(packet) < header.IPv4MinimumSize {
+	ip, ok := parseIPPacket(packet)
+	if !ok {
 		return false
 	}
-
-	// Only handle IPv4 for now
-	if packet[0]>>4 != 4 {
-		return false
-	}
-
-	// Parse IPv4 header
-	ipv4Header := header.IPv4(packet)
-	srcIP := ipv4Header.SourceAddress()
-	dstIP := ipv4Header.DestinationAddress()
-
-	// Convert gvisor tcpip.Address to netip.Addr
-	srcBytes := srcIP.As4()
-	srcAddr := netip.AddrFrom4(srcBytes)
-	dstBytes := dstIP.As4()
-	dstAddr := netip.AddrFrom4(dstBytes)
+	srcAddr, dstAddr := ip.src, ip.dst
 
 	// Traffic for our own tunnel IP (e.g. the olm connection-status probe to the
 	// wgtester, or SSH) is served by the main stack. Without this, an exit node's
-	// 0.0.0.0/0 rule matches it and forwards it out to the host network instead.
+	// 0.0.0.0/0 (or ::/0) rule matches it and forwards it out to the host
+	// network instead.
 	if _, isLocal := p.localAddrs[dstAddr]; isLocal {
 		return false
 	}
 
-	// Parse transport layer to get destination port
-	var dstPort uint16
-	protocol := ipv4Header.TransportProtocol()
-	headerLen := int(ipv4Header.HeaderLength())
+	protocol := ip.protocol
+	if ip.version == 6 {
+		// Multicast and link-local traffic (neighbor discovery, router
+		// solicitations, mDNS) belongs to the link between the client and
+		// newt, never to a resource; an exit node's ::/0 rule must not
+		// carry it out to the host network.
+		if dstAddr.IsMulticast() || dstAddr.IsLinkLocalUnicast() || dstAddr.IsUnspecified() {
+			return false
+		}
+		// Echo requests are the only ICMPv6 messages proxied. The rest
+		// (errors, neighbor discovery) is never addressed to a resource.
+		if protocol == header.ICMPv6ProtocolNumber {
+			t := ip.transportHeader(packet, header.ICMPv6EchoMinimumSize)
+			if t == nil || header.ICMPv6(t).Type() != header.ICMPv6EchoRequest {
+				return false
+			}
+		}
+	}
 
-	// Extract port based on protocol
-	switch protocol {
-	case header.TCPProtocolNumber:
-		if len(packet) < headerLen+header.TCPMinimumSize {
-			return false
-		}
-		tcpHeader := header.TCP(packet[headerLen:])
-		dstPort = tcpHeader.DestinationPort()
-	case header.UDPProtocolNumber:
-		if len(packet) < headerLen+header.UDPMinimumSize {
-			return false
-		}
-		udpHeader := header.UDP(packet[headerLen:])
-		dstPort = udpHeader.DestinationPort()
-	case header.ICMPv4ProtocolNumber:
-		// ICMP doesn't have ports, use port 0 (must match rules with no port restrictions)
-		dstPort = 0
+	// ICMP and protocols other than TCP and UDP have no ports, so they use
+	// port 0, which only matches rules with no port restrictions.
+	srcPort, dstPort := ip.ports(packet)
+	if ip.isICMP() {
 		logger.Debug("HandleIncomingPacket: ICMP packet from %s to %s", srcAddr, dstAddr)
-	default:
-		// For other protocols, use port 0 (must match rules with no port restrictions)
-		dstPort = 0
+	} else if protocol != header.TCPProtocolNumber && protocol != header.UDPProtocolNumber {
 		logger.Debug("HandleIncomingPacket: Unknown protocol %d from %s to %s", protocol, srcAddr, dstAddr)
 	}
 
 	// Check if the source IP, destination IP, port, and protocol match any subnet rule
 	matchedRule := p.subnetLookup.Match(srcAddr, dstAddr, dstPort, protocol)
-	if matchedRule != nil {
-		logger.Debug("HandleIncomingPacket: Matched rule for %s -> %s (proto=%d, port=%d, resourceId=%d)",
-			srcAddr, dstAddr, protocol, dstPort, matchedRule.ResourceId)
+	if matchedRule == nil {
+		return false
+	}
 
-		// Store resource ID for connections without DNAT as well
-		if matchedRule.ResourceId != 0 && matchedRule.RewriteTo == "" {
-			dKey := destKey{
-				srcIP:   srcAddr.String(),
-				dstIP:   dstAddr.String(),
-				dstPort: dstPort,
-				proto:   uint8(protocol),
-			}
+	logger.Debug("HandleIncomingPacket: Matched rule for %s -> %s (proto=%d, port=%d, resourceId=%d)",
+		srcAddr, dstAddr, protocol, dstPort, matchedRule.ResourceId)
+
+	// Store resource ID for connections without DNAT as well
+	if matchedRule.ResourceId != 0 && matchedRule.RewriteTo == "" {
+		dKey := destKey{
+			srcIP:   srcAddr.String(),
+			dstIP:   dstAddr.String(),
+			dstPort: dstPort,
+			proto:   uint8(protocol),
+		}
+		p.natMu.Lock()
+		p.resourceTable[dKey] = matchedRule.ResourceId
+		p.natMu.Unlock()
+	}
+
+	// Check if we need to perform DNAT
+	if matchedRule.RewriteTo != "" {
+		// Key using original destination to track the connection
+		key := connKey{
+			srcIP:   srcAddr.String(),
+			srcPort: srcPort,
+			dstIP:   dstAddr.String(),
+			dstPort: dstPort,
+			proto:   uint8(protocol),
+		}
+
+		// Key for handler lookups (doesn't include srcPort for flexibility)
+		dKey := destKey{
+			srcIP:   srcAddr.String(),
+			dstIP:   dstAddr.String(),
+			dstPort: dstPort,
+			proto:   uint8(protocol),
+		}
+
+		// Store resource ID for access logging if present
+		if matchedRule.ResourceId != 0 {
 			p.natMu.Lock()
 			p.resourceTable[dKey] = matchedRule.ResourceId
 			p.natMu.Unlock()
 		}
 
-		// Check if we need to perform DNAT
-		if matchedRule.RewriteTo != "" {
-			// Create connection tracking key using original destination
-			// This allows us to check if we've already resolved for this connection
-			var srcPort uint16
-			switch protocol {
-			case header.TCPProtocolNumber:
-				tcpHeader := header.TCP(packet[headerLen:])
-				srcPort = tcpHeader.SourcePort()
-			case header.UDPProtocolNumber:
-				udpHeader := header.UDP(packet[headerLen:])
-				srcPort = udpHeader.SourcePort()
+		// Check if we already have a NAT entry for this connection
+		p.natMu.RLock()
+		existingEntry, exists := p.natTable[key]
+		p.natMu.RUnlock()
+
+		var newDst netip.Addr
+		if exists {
+			// Use the previously resolved address for this connection
+			newDst = existingEntry.rewrittenTo
+			logger.Debug("Using existing NAT entry for connection: %s -> %s", dstAddr, newDst)
+		} else {
+			// New connection - resolve the rewrite address
+			var err error
+			newDst, err = p.resolveRewriteAddress(matchedRule, dstAddr)
+			if err != nil {
+				// Failed to resolve, skip DNAT but still proxy the packet
+				logger.Debug("Failed to resolve rewrite address: %v", err)
+				return p.injectOrProxyEcho(packet, ip)
 			}
 
-			// Key using original destination to track the connection
-			key := connKey{
-				srcIP:   srcAddr.String(),
-				srcPort: srcPort,
-				dstIP:   dstAddr.String(),
-				dstPort: dstPort,
-				proto:   uint8(protocol),
+			// Store NAT state for this connection
+			p.natMu.Lock()
+			natEntry := &natState{
+				originalDst: dstAddr,
+				rewrittenTo: newDst,
 			}
+			p.natTable[key] = natEntry
 
-			// Key for handler lookups (doesn't include srcPort for flexibility)
-			dKey := destKey{
-				srcIP:   srcAddr.String(),
-				dstIP:   dstAddr.String(),
-				dstPort: dstPort,
-				proto:   uint8(protocol),
+			// Create reverse lookup key for O(1) reply packet lookups
+			// Key: (rewrittenTo, originalSrcIP, originalSrcPort, originalDstPort, proto)
+			reverseKey := reverseConnKey{
+				rewrittenTo:     newDst.String(),
+				originalSrcIP:   srcAddr.String(),
+				originalSrcPort: srcPort,
+				originalDstPort: dstPort,
+				proto:           uint8(protocol),
 			}
+			p.reverseNatTable[reverseKey] = natEntry
 
-			// Store resource ID for access logging if present
+			// Store destination rewrite for handler lookups
+			p.destRewriteTable[dKey] = newDst
+
+			// Also store the resource ID under the rewritten destination key so that
+			// TCP/UDP handlers can find it after DNAT (they see the post-NAT dst IP).
 			if matchedRule.ResourceId != 0 {
-				p.natMu.Lock()
-				p.resourceTable[dKey] = matchedRule.ResourceId
-				p.natMu.Unlock()
+				rewrittenKey := destKey{
+					srcIP:   srcAddr.String(),
+					dstIP:   newDst.String(),
+					dstPort: dstPort,
+					proto:   uint8(protocol),
+				}
+				p.resourceTable[rewrittenKey] = matchedRule.ResourceId
 			}
-
-			// Check if we already have a NAT entry for this connection
-			p.natMu.RLock()
-			existingEntry, exists := p.natTable[key]
-			p.natMu.RUnlock()
-
-			var newDst netip.Addr
-			if exists {
-				// Use the previously resolved address for this connection
-				newDst = existingEntry.rewrittenTo
-				logger.Debug("Using existing NAT entry for connection: %s -> %s", dstAddr, newDst)
-			} else {
-				// New connection - resolve the rewrite address
-				var err error
-				newDst, err = p.resolveRewriteAddress(matchedRule, dstAddr)
-				if err != nil {
-					// Failed to resolve, skip DNAT but still proxy the packet
-					logger.Debug("Failed to resolve rewrite address: %v", err)
-					pkb := stack.NewPacketBuffer(stack.PacketBufferOptions{
-						Payload: buffer.MakeWithData(packet),
-					})
-					p.proxyEp.InjectInbound(header.IPv4ProtocolNumber, pkb)
-					pkb.DecRef()
-					return true
-				}
-
-				// Store NAT state for this connection
-				p.natMu.Lock()
-				natEntry := &natState{
-					originalDst: dstAddr,
-					rewrittenTo: newDst,
-				}
-				p.natTable[key] = natEntry
-
-				// Create reverse lookup key for O(1) reply packet lookups
-				// Key: (rewrittenTo, originalSrcIP, originalSrcPort, originalDstPort, proto)
-				reverseKey := reverseConnKey{
-					rewrittenTo:     newDst.String(),
-					originalSrcIP:   srcAddr.String(),
-					originalSrcPort: srcPort,
-					originalDstPort: dstPort,
-					proto:           uint8(protocol),
-				}
-				p.reverseNatTable[reverseKey] = natEntry
-
-				// Store destination rewrite for handler lookups
-				p.destRewriteTable[dKey] = newDst
-
-				// Also store the resource ID under the rewritten destination key so that
-				// TCP/UDP handlers can find it after DNAT (they see the post-NAT dst IP).
-				if matchedRule.ResourceId != 0 {
-					rewrittenKey := destKey{
-						srcIP:   srcAddr.String(),
-						dstIP:   newDst.String(),
-						dstPort: dstPort,
-						proto:   uint8(protocol),
-					}
-					p.resourceTable[rewrittenKey] = matchedRule.ResourceId
-				}
-				p.natMu.Unlock()
-				logger.Debug("New NAT entry for connection: %s -> %s", dstAddr, newDst)
-			}
-
-			// Check if target is loopback - if so, don't rewrite packet destination
-			// as gVisor will drop martian packets. Instead, the handlers will use
-			// destRewriteTable to find the actual target address.
-			//
-			// ICMP is left unrewritten as well: echo requests are terminated by
-			// the ICMP handler, which builds the echo reply itself and never
-			// passes through the reverse NAT in ReadOutgoingPacket. It has to
-			// see the original destination so the reply is sent from the
-			// address the client actually pinged, not from the DNAT target.
-			if newDst.IsLoopback() {
-				logger.Debug("Target is loopback, not rewriting packet - handlers will use rewrite table")
-			} else if protocol == header.ICMPv4ProtocolNumber {
-				logger.Debug("ICMP packet, not rewriting packet - ICMP handler will use rewrite table")
-			} else {
-				// Rewrite the packet only for non-loopback TCP/UDP destinations
-				packet = p.rewritePacketDestination(packet, newDst)
-				if packet == nil {
-					return false
-				}
-			}
+			p.natMu.Unlock()
+			logger.Debug("New NAT entry for connection: %s -> %s", dstAddr, newDst)
 		}
 
-		// Inject into proxy stack
-		pkb := stack.NewPacketBuffer(stack.PacketBufferOptions{
-			Payload: buffer.MakeWithData(packet),
-		})
-		p.proxyEp.InjectInbound(header.IPv4ProtocolNumber, pkb)
-		// The stack clones anything it retains; release our reference.
-		pkb.DecRef()
-		logger.Debug("HandleIncomingPacket: Injected packet into proxy stack (proto=%d)", protocol)
-		return true
+		// Check if target is loopback - if so, don't rewrite packet destination
+		// as gVisor will drop martian packets. Instead, the handlers will use
+		// destRewriteTable to find the actual target address.
+		//
+		// A target of the other address family (e.g. an IPv6 host behind an
+		// IPv4 alias address) can't be written into the packet either; the
+		// handlers dial it the same way, from the rewrite table.
+		//
+		// ICMP is left unrewritten as well: echo requests are terminated by
+		// the ICMP handler, which builds the echo reply itself and never
+		// passes through the reverse NAT in ReadOutgoingPacket. It has to
+		// see the original destination so the reply is sent from the
+		// address the client actually pinged, not from the DNAT target.
+		if newDst.IsLoopback() {
+			logger.Debug("Target is loopback, not rewriting packet - handlers will use rewrite table")
+		} else if newDst.Unmap().Is4() != dstAddr.Is4() {
+			logger.Debug("Target %s is of the other address family, not rewriting packet - handlers will use rewrite table", newDst)
+		} else if ip.isICMP() {
+			logger.Debug("ICMP packet, not rewriting packet - ICMP handler will use rewrite table")
+		} else {
+			// Rewrite the packet only for non-loopback TCP/UDP destinations
+			packet = rewritePacketAddress(packet, newDst, false)
+			if packet == nil {
+				return false
+			}
+		}
 	}
 
-	// logger.Debug("HandleIncomingPacket: No matching rule for %s -> %s (proto=%d, port=%d)",
-	// srcAddr, dstAddr, protocol, dstPort)
-	return false
+	return p.injectOrProxyEcho(packet, ip)
 }
 
-// rewritePacketDestination rewrites the destination IP in a packet and recalculates checksums
-func (p *ProxyHandler) rewritePacketDestination(packet []byte, newDst netip.Addr) []byte {
-	if len(packet) < header.IPv4MinimumSize {
-		return nil
+// injectOrProxyEcho injects a matched packet into the proxy stack, except an
+// ICMPv6 echo request: gVisor answers every IPv6 echo request itself, before
+// any transport handler sees it, so in promiscuous mode every IPv6 ping would
+// succeed whether or not the target is up. Those are handed to the ICMP
+// handler directly instead, which pings the real target like it does for
+// IPv4.
+func (p *ProxyHandler) injectOrProxyEcho(packet []byte, ip ipPacket) bool {
+	if ip.version == 6 && ip.protocol == header.ICMPv6ProtocolNumber {
+		if p.icmpHandler == nil {
+			return false
+		}
+		t := ip.transportHeader(packet, header.ICMPv6EchoMinimumSize)
+		if t == nil {
+			return false
+		}
+		return p.icmpHandler.handleICMPv6Echo(ip.src, ip.dst, header.ICMPv6(t))
 	}
 
-	// Make a copy to avoid modifying the original
-	pkt := make([]byte, len(packet))
-	copy(pkt, packet)
-
-	ipv4Header := header.IPv4(pkt)
-	headerLen := int(ipv4Header.HeaderLength())
-
-	// Rewrite destination IP
-	newDstBytes := newDst.As4()
-	newDstAddr := tcpip.AddrFrom4(newDstBytes)
-	ipv4Header.SetDestinationAddress(newDstAddr)
-
-	// Recalculate IP checksum
-	ipv4Header.SetChecksum(0)
-	ipv4Header.SetChecksum(^ipv4Header.CalculateChecksum())
-
-	// Update transport layer checksum if needed
-	protocol := ipv4Header.TransportProtocol()
-	switch protocol {
-	case header.TCPProtocolNumber:
-		if len(pkt) >= headerLen+header.TCPMinimumSize {
-			tcpHeader := header.TCP(pkt[headerLen:])
-			tcpHeader.SetChecksum(0)
-			xsum := header.PseudoHeaderChecksum(
-				header.TCPProtocolNumber,
-				ipv4Header.SourceAddress(),
-				ipv4Header.DestinationAddress(),
-				uint16(len(pkt)-headerLen),
-			)
-			xsum = checksum.Checksum(pkt[headerLen:], xsum)
-			tcpHeader.SetChecksum(^xsum)
-		}
-	case header.UDPProtocolNumber:
-		if len(pkt) >= headerLen+header.UDPMinimumSize {
-			udpHeader := header.UDP(pkt[headerLen:])
-			udpHeader.SetChecksum(0)
-			xsum := header.PseudoHeaderChecksum(
-				header.UDPProtocolNumber,
-				ipv4Header.SourceAddress(),
-				ipv4Header.DestinationAddress(),
-				uint16(len(pkt)-headerLen),
-			)
-			xsum = checksum.Checksum(pkt[headerLen:], xsum)
-			udpHeader.SetChecksum(^xsum)
-		}
-	}
-
-	return pkt
-}
-
-// rewritePacketSource rewrites the source IP in a packet and recalculates checksums (for reverse NAT)
-func (p *ProxyHandler) rewritePacketSource(packet []byte, newSrc netip.Addr) []byte {
-	if len(packet) < header.IPv4MinimumSize {
-		return nil
-	}
-
-	// Make a copy to avoid modifying the original
-	pkt := make([]byte, len(packet))
-	copy(pkt, packet)
-
-	ipv4Header := header.IPv4(pkt)
-	headerLen := int(ipv4Header.HeaderLength())
-
-	// Rewrite source IP
-	newSrcBytes := newSrc.As4()
-	newSrcAddr := tcpip.AddrFrom4(newSrcBytes)
-	ipv4Header.SetSourceAddress(newSrcAddr)
-
-	// Recalculate IP checksum
-	ipv4Header.SetChecksum(0)
-	ipv4Header.SetChecksum(^ipv4Header.CalculateChecksum())
-
-	// Update transport layer checksum if needed
-	protocol := ipv4Header.TransportProtocol()
-	switch protocol {
-	case header.TCPProtocolNumber:
-		if len(pkt) >= headerLen+header.TCPMinimumSize {
-			tcpHeader := header.TCP(pkt[headerLen:])
-			tcpHeader.SetChecksum(0)
-			xsum := header.PseudoHeaderChecksum(
-				header.TCPProtocolNumber,
-				ipv4Header.SourceAddress(),
-				ipv4Header.DestinationAddress(),
-				uint16(len(pkt)-headerLen),
-			)
-			xsum = checksum.Checksum(pkt[headerLen:], xsum)
-			tcpHeader.SetChecksum(^xsum)
-		}
-	case header.UDPProtocolNumber:
-		if len(pkt) >= headerLen+header.UDPMinimumSize {
-			udpHeader := header.UDP(pkt[headerLen:])
-			udpHeader.SetChecksum(0)
-			xsum := header.PseudoHeaderChecksum(
-				header.UDPProtocolNumber,
-				ipv4Header.SourceAddress(),
-				ipv4Header.DestinationAddress(),
-				uint16(len(pkt)-headerLen),
-			)
-			xsum = checksum.Checksum(pkt[headerLen:], xsum)
-			udpHeader.SetChecksum(^xsum)
-		}
-	}
-
-	return pkt
+	pkb := stack.NewPacketBuffer(stack.PacketBufferOptions{
+		Payload: buffer.MakeWithData(packet),
+	})
+	p.proxyEp.InjectInbound(ip.networkProtocol(), pkb)
+	// The stack clones anything it retains; release our reference.
+	pkb.DecRef()
+	logger.Debug("HandleIncomingPacket: Injected packet into proxy stack (proto=%d)", ip.protocol)
+	return true
 }
 
 // ReadOutgoingPacket reads packets from the proxy stack that need to be
@@ -943,34 +843,15 @@ func (p *ProxyHandler) ReadOutgoingPacket() *buffer.View {
 
 		// Check if we need to perform reverse NAT
 		packet := view.AsSlice()
-		if len(packet) >= header.IPv4MinimumSize && packet[0]>>4 == 4 {
-			ipv4Header := header.IPv4(packet)
-			srcIP := ipv4Header.SourceAddress()
-			dstIP := ipv4Header.DestinationAddress()
-			protocol := ipv4Header.TransportProtocol()
-			headerLen := int(ipv4Header.HeaderLength())
-
-			// Extract ports
-			var srcPort, dstPort uint16
-			switch protocol {
-			case header.TCPProtocolNumber:
-				if len(packet) >= headerLen+header.TCPMinimumSize {
-					tcpHeader := header.TCP(packet[headerLen:])
-					srcPort = tcpHeader.SourcePort()
-					dstPort = tcpHeader.DestinationPort()
-				}
-			case header.UDPProtocolNumber:
-				if len(packet) >= headerLen+header.UDPMinimumSize {
-					udpHeader := header.UDP(packet[headerLen:])
-					srcPort = udpHeader.SourcePort()
-					dstPort = udpHeader.DestinationPort()
-				}
-			case header.ICMPv4ProtocolNumber:
-				// ICMP packets don't need NAT translation in our implementation
-				// since we construct reply packets with the correct addresses
-				logger.Debug("ReadOutgoingPacket: ICMP packet from %s to %s", srcIP, dstIP)
+		if ip, ok := parseIPPacket(packet); ok {
+			// ICMP packets don't need NAT translation in our implementation
+			// since we construct reply packets with the correct addresses
+			if ip.isICMP() {
+				logger.Debug("ReadOutgoingPacket: ICMP packet from %s to %s", ip.src, ip.dst)
 				return view
 			}
+
+			srcPort, dstPort := ip.ports(packet)
 
 			// Look up NAT state for reverse translation using O(1) reverse lookup map
 			// Key: (rewrittenTo, originalSrcIP, originalSrcPort, originalDstPort, proto)
@@ -981,20 +862,20 @@ func (p *ProxyHandler) ReadOutgoingPacket() *buffer.View {
 			// - reply's dstPort = originalSrcPort (original source port)
 			p.natMu.RLock()
 			reverseKey := reverseConnKey{
-				rewrittenTo:     srcIP.String(), // Reply's source is the rewritten address
-				originalSrcIP:   dstIP.String(), // Reply's destination is the original source
-				originalSrcPort: dstPort,        // Reply's destination port is the original source port
-				originalDstPort: srcPort,        // Reply's source port is the original destination port
-				proto:           uint8(protocol),
+				rewrittenTo:     ip.src.String(), // Reply's source is the rewritten address
+				originalSrcIP:   ip.dst.String(), // Reply's destination is the original source
+				originalSrcPort: dstPort,         // Reply's destination port is the original source port
+				originalDstPort: srcPort,         // Reply's source port is the original destination port
+				proto:           uint8(ip.protocol),
 			}
 			natEntry := p.reverseNatTable[reverseKey]
 			p.natMu.RUnlock()
 
 			if natEntry != nil {
 				// Perform reverse NAT - rewrite source to original destination
-				packet = p.rewritePacketSource(packet, natEntry.originalDst)
-				if packet != nil {
-					return buffer.NewViewWithData(packet)
+				if rewritten := rewritePacketAddress(packet, natEntry.originalDst, true); rewritten != nil {
+					view.Release()
+					return buffer.NewViewWithData(rewritten)
 				}
 			}
 		}

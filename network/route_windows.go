@@ -120,12 +120,13 @@ func WindowsAddBypassRoute(destIP string, tunnelInterface string) error {
 // was changed.
 func windowsEnsureBypassRoute(destIP string, tunnelInterface string) (bool, error) {
 	addr, err := netip.ParseAddr(destIP)
-	if err != nil || !addr.Is4() {
-		return false, fmt.Errorf("invalid IPv4 destination address: %s", destIP)
+	if err != nil {
+		return false, fmt.Errorf("invalid destination address: %s", destIP)
 	}
+	addr = addr.Unmap()
 	host := netip.PrefixFrom(addr, addr.BitLen())
 
-	routes, err := winipcfg.GetIPForwardTable2(windows.AF_INET)
+	routes, err := winipcfg.GetIPForwardTable2(windowsAddressFamily(addr))
 	if err != nil {
 		return false, fmt.Errorf("failed to get route table: %v", err)
 	}
@@ -188,7 +189,7 @@ func windowsBypassNextHop(routes []winipcfg.MibIPforwardRow2, addr netip.Addr, t
 		if hasTunnelLUID && route.InterfaceLUID == tunnelLUID {
 			continue
 		}
-		iface, err := route.InterfaceLUID.IPInterface(windows.AF_INET)
+		iface, err := route.InterfaceLUID.IPInterface(windowsAddressFamily(addr))
 		if err != nil || !iface.Connected {
 			continue
 		}
@@ -203,6 +204,14 @@ func windowsBypassNextHop(routes []winipcfg.MibIPforwardRow2, addr netip.Addr, t
 	return best, nil
 }
 
+// windowsAddressFamily is addr's winipcfg address family.
+func windowsAddressFamily(addr netip.Addr) winipcfg.AddressFamily {
+	if addr.Is4() {
+		return windows.AF_INET
+	}
+	return windows.AF_INET6
+}
+
 // WindowsRemoveBypassRoute removes a route previously added by
 // WindowsAddBypassRoute. It deliberately does not re-derive the route via a
 // longest-prefix-match lookup - by the time this runs, our own /32 bypass
@@ -213,16 +222,10 @@ func WindowsRemoveBypassRoute(destIP string) error {
 	if err != nil {
 		return fmt.Errorf("invalid destination address: %v", err)
 	}
+	addr = addr.Unmap()
 	prefix := netip.PrefixFrom(addr, addr.BitLen())
 
-	var family winipcfg.AddressFamily
-	if addr.Is4() {
-		family = 2
-	} else {
-		family = 23
-	}
-
-	routes, err := winipcfg.GetIPForwardTable2(family)
+	routes, err := winipcfg.GetIPForwardTable2(windowsAddressFamily(addr))
 	if err != nil {
 		return fmt.Errorf("failed to get route table: %v", err)
 	}
