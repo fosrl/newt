@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/fosrl/newt/nat64"
 	wgConn "golang.zx2c4.com/wireguard/conn"
 )
 
@@ -634,5 +635,42 @@ func TestSocketReceiveSurvivesRebind(t *testing.T) {
 		case <-deadline:
 			t.Fatal("receive function did not return a packet from the new socket within 3s")
 		}
+	}
+}
+
+func TestPhysicalDestNAT64(t *testing.T) {
+	t.Cleanup(func() { nat64.Set(netip.Prefix{}) })
+
+	dual, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4zero})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dual.Close()
+	v4only, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v4only.Close()
+
+	public := netip.MustParseAddrPort("203.0.113.7:21820")
+	synth := netip.MustParseAddrPort("[64:ff9b::203.0.113.7]:21820")
+
+	if got := physicalDest(dual, public); got != public {
+		t.Fatalf("no prefix: got %s, want %s", got, public)
+	}
+
+	nat64.Set(netip.MustParsePrefix("64:ff9b::/96"))
+	if got := physicalDest(dual, public); got != synth {
+		t.Fatalf("dual-stack socket: got %s, want %s", got, synth)
+	}
+	if got := physicalDest(v4only, public); got != public {
+		t.Fatalf("IPv4-only socket: got %s, want %s unchanged", got, public)
+	}
+	if got := peerAddrPort(net.UDPAddrFromAddrPort(synth)); got != public {
+		t.Fatalf("peerAddrPort(%s) = %s, want %s", synth, got, public)
+	}
+	mapped := &net.UDPAddr{IP: net.ParseIP("203.0.113.7"), Port: 21820}
+	if got := peerAddrPort(mapped); got != public {
+		t.Fatalf("peerAddrPort(mapped) = %s, want %s", got, public)
 	}
 }

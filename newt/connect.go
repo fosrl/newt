@@ -2,6 +2,7 @@ package newt
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -53,16 +54,6 @@ func (n *Newt) handleConnect(ctx context.Context, msg websocket.WSMessage) {
 		n.pendingRegisterChainId = ""
 	}
 
-	if n.stopFunc != nil {
-		n.stopFunc()
-		n.stopFunc = nil
-	}
-
-	if n.connected {
-		n.closeWgTunnel()
-		n.connected = false
-	}
-
 	logger.Debug("Received registration message data: %+v", msg.Data)
 
 	jsonData, err := json.Marshal(msg.Data)
@@ -83,6 +74,27 @@ func (n *Newt) handleConnect(ctx context.Context, msg websocket.WSMessage) {
 		regResult = "failure"
 		return
 	}
+
+	// Check the server's key before tearing anything down, so a malformed
+	// message leaves the current tunnel in place.
+	serverKeyHex, err := util.FixKey(wgData.PublicKey)
+	if err != nil {
+		logger.Error("Rejecting registration: invalid server public key: %v", err)
+		regResult = "failure"
+		return
+	}
+	privateKeyHex := hex.EncodeToString(n.privateKey[:])
+
+	if n.stopFunc != nil {
+		n.stopFunc()
+		n.stopFunc = nil
+	}
+
+	if n.connected {
+		n.closeWgTunnel()
+		n.connected = false
+	}
+
 	n.wgData = wgData
 
 	logger.Debug(fmtReceivedMsg, msg)
@@ -156,7 +168,7 @@ func (n *Newt) handleConnect(ctx context.Context, msg websocket.WSMessage) {
 public_key=%s
 allowed_ip=%s/32
 endpoint=%s
-persistent_keepalive_interval=5`, util.FixKey(n.privateKey.String()), util.FixKey(n.wgData.PublicKey), n.wgData.ServerIP, resolvedEndpoint)
+persistent_keepalive_interval=5`, privateKeyHex, serverKeyHex, n.wgData.ServerIP, resolvedEndpoint)
 
 	if err = n.dev.IpcSet(wgConfig); err != nil {
 		logger.Error("Failed to configure WireGuard device: %v", err)
@@ -196,7 +208,7 @@ persistent_keepalive_interval=5`, util.FixKey(n.privateKey.String()), util.FixKe
 	n.activeRemoteSubnets = nil
 	if len(n.wgData.RemoteExitNodeSubnets) > 0 {
 		for _, subnet := range n.wgData.RemoteExitNodeSubnets {
-			subnetCfg := fmt.Sprintf("public_key=%s\nallowed_ip=%s", util.FixKey(n.wgData.PublicKey), subnet)
+			subnetCfg := fmt.Sprintf("public_key=%s\nallowed_ip=%s", serverKeyHex, subnet)
 			if err := n.dev.IpcSet(subnetCfg); err != nil {
 				logger.Warn("Failed to add AllowedIP %s to main tunnel: %v", subnet, err)
 			}

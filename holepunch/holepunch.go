@@ -69,6 +69,23 @@ const defaultSendHolepunchIntervalMin = 1 * time.Second
 // server recorded from the last hole punch - stays the same between punches.
 const natKeepaliveInterval = 20 * time.Second
 
+// exitNodeResolveTTL bounds how long runMultipleExitNodes reuses its
+// startup resolution of exit-node hostnames. DNS answers (and the
+// records behind failover/migration) change well past any single
+// lookup's lifetime; without periodic re-resolution the manager keeps
+// punching the originally resolved IP forever (#355). Matches the
+// tester.go address-cache TTL.
+const exitNodeResolveTTL = 5 * time.Minute
+
+// shouldRefreshResolution reports whether cached exit-node resolutions
+// are stale enough to re-resolve: TTL elapsed, or nothing resolved yet.
+func shouldRefreshResolution(resolvedAt time.Time, now time.Time, resolvedCount int) bool {
+	if resolvedCount == 0 {
+		return true
+	}
+	return now.Sub(resolvedAt) >= exitNodeResolveTTL
+}
+
 // natKeepalivePacket only exists to keep the NAT mapping alive, so it is much
 // cheaper for the exit node than a hole punch. Gerbil drops it on sight; older
 // gerbils fail to parse the ephemeral key and drop it silently before doing
@@ -315,13 +332,32 @@ func (m *Manager) ResetServerHolepunchInterval() {
 	}
 }
 
+// RefreshAddresses resolves every exit node again and sends a hole punch to
+// each, for when the host's network changed in a way that may change which
+// address (and family) should be used: see util.ResolveDomainAll. Without it
+// the running loop keeps punching the addresses it resolved before the
+// change until the exit nodes are next updated.
+func (m *Manager) RefreshAddresses() {
+	m.triggerAddrCacheMu.Lock()
+	m.triggerAddrCache = nil
+	m.triggerAddrCacheMu.Unlock()
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.running && m.updateChan != nil {
+		select {
+		case m.updateChan <- struct{}{}:
+		default:
+			// A refresh is already pending.
+		}
+	}
+}
+
 // resolveExitNodeAddrs resolves exitNode.Endpoint to every candidate UDP
-// address (all address families) it currently has, rather than collapsing to
-// a single IPv4-preferred address. Hole punch sends are cheap, best-effort
-// UDP packets, so trying every candidate costs little and means whichever
-// address family the local network path actually has a route for gets used -
-// e.g. on an IPv6-only/NAT64 network where an IPv4 candidate exists in DNS
-// but has no route at all. See https://github.com/fosrl/olm/issues/108.
+// address (all address families) it currently has, in preference order (see
+// util.ResolveDomainAll). punchExitNode sends to the first that works, so a
+// candidate whose family has no route (e.g. IPv4 on an IPv6-only network) is
+// skipped. See https://github.com/fosrl/olm/issues/108.
 func (m *Manager) resolveExitNodeAddrs(exitNode ExitNode) ([]*net.UDPAddr, error) {
 	var hosts []string
 	var err error
@@ -420,19 +456,13 @@ func (m *Manager) TriggerHolePunch() error {
 			continue
 		}
 
-		sentAny := false
-		for _, remoteAddr := range remoteAddrs {
-			if err := m.sendHolePunch(remoteAddr, exitNode.PublicKey); err != nil {
-				logger.Warn("Failed to send on-demand hole punch to %s: %v", remoteAddr, err)
-				continue
-			}
-			sentAny = true
+		remoteAddr, err := m.punchExitNode(remoteAddrs, exitNode.PublicKey)
+		if err != nil {
+			logger.Warn("Failed to send on-demand hole punch to %s: %v", exitNode.Endpoint, err)
+			continue
 		}
-
-		if sentAny {
-			logger.Debug("Sent on-demand hole punch to %s", exitNode.Endpoint)
-			successCount++
-		}
+		logger.Debug("Sent on-demand hole punch to %s (%s)", exitNode.Endpoint, remoteAddr)
+		successCount++
 	}
 
 	if successCount == 0 {
@@ -519,9 +549,12 @@ func (m *Manager) runMultipleExitNodes() {
 		logger.Info("UDP hole punch goroutine ended for all exit nodes")
 	}()
 
-	// Resolve all endpoints upfront
+	// Resolve all endpoints upfront. Each exit node keeps its candidate
+	// addresses in preference order; active is the one the last hole punch
+	// went to, which NAT keepalives follow.
 	type resolvedExitNode struct {
-		remoteAddr   *net.UDPAddr
+		remoteAddrs  []*net.UDPAddr
+		active       *net.UDPAddr
 		publicKey    string
 		endpointName string
 	}
@@ -542,29 +575,42 @@ func (m *Manager) runMultipleExitNodes() {
 				continue
 			}
 
-			for _, remoteAddr := range remoteAddrs {
-				resolvedNodes = append(resolvedNodes, resolvedExitNode{
-					remoteAddr:   remoteAddr,
-					publicKey:    exitNode.PublicKey,
-					endpointName: exitNode.Endpoint,
-				})
-				logger.Debug("Resolved exit node: %s -> %s", exitNode.Endpoint, remoteAddr.String())
-			}
+			resolvedNodes = append(resolvedNodes, resolvedExitNode{
+				remoteAddrs:  remoteAddrs,
+				publicKey:    exitNode.PublicKey,
+				endpointName: exitNode.Endpoint,
+			})
+			logger.Debug("Resolved exit node: %s -> %v", exitNode.Endpoint, remoteAddrs)
 		}
 		return resolvedNodes
 	}
 
+	// punchAll sends one hole punch to each exit node. Failures are logged at
+	// debug level except on the first round, which logs warnings.
+	punchAll := func(nodes []resolvedExitNode, firstRound bool) {
+		for i := range nodes {
+			node := &nodes[i]
+			addr, err := m.punchExitNode(node.remoteAddrs, node.publicKey)
+			if err != nil {
+				if firstRound {
+					logger.Warn("Failed to send initial hole punch to %s: %v", node.endpointName, err)
+				} else {
+					logger.Debug("Failed to send hole punch to %s: %v", node.endpointName, err)
+				}
+				continue
+			}
+			node.active = addr
+		}
+	}
+
 	resolvedNodes := resolveNodes()
+	resolvedAt := time.Now()
 
 	if len(resolvedNodes) == 0 {
 		logger.Info("No exit nodes available yet, waiting for nodes to be added")
 	} else {
 		// Send initial hole punch to all exit nodes
-		for _, node := range resolvedNodes {
-			if err := m.sendHolePunch(node.remoteAddr, node.publicKey); err != nil {
-				logger.Warn("Failed to send initial hole punch to %s: %v", node.endpointName, err)
-			}
-		}
+		punchAll(resolvedNodes, true)
 	}
 
 	// Start with minimum interval
@@ -587,6 +633,7 @@ func (m *Manager) runMultipleExitNodes() {
 			// Re-resolve exit nodes when update is signaled
 			logger.Info("Refreshing exit nodes for hole punching")
 			resolvedNodes = resolveNodes()
+			resolvedAt = time.Now()
 			if len(resolvedNodes) == 0 {
 				logger.Warn("No exit nodes available after refresh")
 			} else {
@@ -598,11 +645,7 @@ func (m *Manager) runMultipleExitNodes() {
 			m.mu.Unlock()
 			ticker.Reset(m.sendHolepunchInterval)
 			// Send immediate hole punch to newly resolved nodes
-			for _, node := range resolvedNodes {
-				if err := m.sendHolePunch(node.remoteAddr, node.publicKey); err != nil {
-					logger.Debug("Failed to send hole punch to %s: %v", node.endpointName, err)
-				}
-			}
+			punchAll(resolvedNodes, false)
 		case <-keepaliveTicker.C:
 			// Only needed once hole punches are further apart than the
 			// keepalive interval. Custom longer intervals (olm low power mode)
@@ -615,18 +658,27 @@ func (m *Manager) runMultipleExitNodes() {
 				continue
 			}
 			for _, node := range resolvedNodes {
-				if _, err := m.sharedBind.WriteToUDP(natKeepalivePacket, node.remoteAddr); err != nil {
+				if node.active == nil {
+					continue
+				}
+				if _, err := m.sharedBind.WriteToUDP(natKeepalivePacket, node.active); err != nil {
 					logger.Debug("Failed to send NAT keepalive to %s: %v", node.endpointName, err)
 				}
 			}
 		case <-ticker.C:
+			// Re-resolve when the cached answers are stale, so a DNS
+			// change (failover, migration, external-dns update) takes
+			// effect without restarting newt (#355).
+			if shouldRefreshResolution(resolvedAt, time.Now(), len(resolvedNodes)) {
+				refreshed := resolveNodes()
+				if len(refreshed) > 0 {
+					resolvedNodes = refreshed
+				}
+				resolvedAt = time.Now()
+			}
 			// Send hole punch to all exit nodes (if any are available)
 			if len(resolvedNodes) > 0 {
-				for _, node := range resolvedNodes {
-					if err := m.sendHolePunch(node.remoteAddr, node.publicKey); err != nil {
-						logger.Debug("Failed to send hole punch to %s: %v", node.endpointName, err)
-					}
-				}
+				punchAll(resolvedNodes, false)
 				// Exponential backoff: double the interval up to max
 				m.mu.Lock()
 				newInterval := m.sendHolepunchInterval * 2
@@ -645,6 +697,30 @@ func (m *Manager) runMultipleExitNodes() {
 }
 
 // sendHolePunch sends an encrypted hole punch packet using the shared bind
+// punchExitNode sends a hole punch to the first of addrs (in the preference
+// order util.ResolveDomainAll returns) that the socket accepts it for, and
+// returns that address. Only one address gets the punch: the NAT mapping is
+// different per address family, so punching over both would make gerbil
+// report two endpoints for this peer and Pangolin flip between them. The
+// first address is also the one the WireGuard endpoint resolves to, so the
+// endpoint gerbil reports matches where WireGuard traffic comes from. A send
+// error (e.g. no route for that family right now) moves on to the next.
+func (m *Manager) punchExitNode(addrs []*net.UDPAddr, serverPubKey string) (*net.UDPAddr, error) {
+	if len(addrs) == 0 {
+		return nil, fmt.Errorf("no addresses to send to")
+	}
+	var lastErr error
+	for _, addr := range addrs {
+		if err := m.sendHolePunch(addr, serverPubKey); err != nil {
+			logger.Debug("Hole punch to %s failed, trying next address: %v", addr, err)
+			lastErr = err
+			continue
+		}
+		return addr, nil
+	}
+	return nil, lastErr
+}
+
 func (m *Manager) sendHolePunch(remoteAddr *net.UDPAddr, serverPubKey string) error {
 	m.mu.Lock()
 	token := m.token

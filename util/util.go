@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net"
+	"strconv"
 	"strings"
 
 	mathrand "math/rand/v2"
@@ -84,21 +85,9 @@ func resolveIPs(host string, publicDNS []string) ([]net.IP, error) {
 	return nil, fmt.Errorf("DNS lookup failed using all upstream servers: %v", lastErr)
 }
 
-// pickAddr chooses a single address from ips, preferring IPv4 for
-// backward-compatible callers that only ever use one address (e.g. a
-// WireGuard peer endpoint). Returns "" if ips is empty.
-func pickAddr(ips []net.IP) string {
-	for _, ip := range ips {
-		if ipv4 := ip.To4(); ipv4 != nil {
-			return ipv4.String()
-		}
-	}
-	if len(ips) == 0 {
-		return ""
-	}
-	return ips[0].String()
-}
-
+// ResolveDomainUpstream resolves domain to the single address this host
+// should use to reach it (see orderCandidates), as "ip:port" (or a bare ip if
+// domain had no port).
 func ResolveDomainUpstream(domain string, publicDNS []string) (string, error) {
 	host, port, literalIP := splitDomainHostPort(domain)
 	if literalIP != nil {
@@ -116,7 +105,7 @@ func ResolveDomainUpstream(domain string, publicDNS []string) (string, error) {
 		return "", fmt.Errorf("no IP addresses found for domain %s", host)
 	}
 
-	ipAddr := pickAddr(ips)
+	ipAddr := orderCandidates(ips)[0].String()
 	if port != "" {
 		ipAddr = net.JoinHostPort(ipAddr, port)
 	}
@@ -127,14 +116,51 @@ func ResolveDomain(domain string) (string, error) {
 	return ResolveDomainUpstream(domain, nil)
 }
 
+// ResolveDomainIPv4FirstUpstream resolves domain to its first IPv4 address
+// (or its first address if it has no IPv4 one), whatever this host's routes
+// are, as "ip:port" (or a bare ip if domain had no port).
+//
+// Unlike ResolveDomainUpstream, the answer doesn't depend on the network the
+// host is on, so it suits state that is added under one name and removed
+// later under the same name, such as olm's gateway bypass routes: those are
+// IPv4 host routes, and resolving again on removal has to find the address
+// the route was added for.
+func ResolveDomainIPv4FirstUpstream(domain string, publicDNS []string) (string, error) {
+	host, port, literalIP := splitDomainHostPort(domain)
+	if literalIP != nil {
+		if port != "" {
+			return net.JoinHostPort(literalIP.String(), port), nil
+		}
+		return literalIP.String(), nil
+	}
+
+	ips, err := resolveIPs(host, publicDNS)
+	if err != nil {
+		return "", err
+	}
+	if len(ips) == 0 {
+		return "", fmt.Errorf("no IP addresses found for domain %s", host)
+	}
+
+	ip := ips[0]
+	for _, candidate := range ips {
+		if v4 := candidate.To4(); v4 != nil {
+			ip = v4
+			break
+		}
+	}
+	ipAddr := ip.String()
+	if port != "" {
+		ipAddr = net.JoinHostPort(ipAddr, port)
+	}
+	return ipAddr, nil
+}
+
 // ResolveDomainAllUpstream resolves domain to every candidate address (all
 // families, deduplicated), each formatted as "ip:port" (or bare ip if domain
-// had no port). Unlike ResolveDomainUpstream, which collapses to a single
-// IPv4-preferred address, this lets a caller that can try more than one
-// candidate (e.g. UDP hole punching) reach the destination over whichever
-// address family the local network path actually has a route for, instead of
-// always preferring an IPv4 address that may be completely unreachable (e.g.
-// on an IPv6-only/NAT64 network). See
+// had no port), in preference order (see orderCandidates). The first entry is
+// always the address ResolveDomainUpstream returns; callers that can fall
+// back (hole punching, dialing the server) try the rest in order. See
 // https://github.com/fosrl/olm/issues/108.
 func ResolveDomainAllUpstream(domain string, publicDNS []string) ([]string, error) {
 	host, port, literalIP := splitDomainHostPort(domain)
@@ -153,20 +179,27 @@ func ResolveDomainAllUpstream(domain string, publicDNS []string) ([]string, erro
 		return nil, fmt.Errorf("no IP addresses found for domain %s", host)
 	}
 
-	seen := make(map[string]bool, len(ips))
-	results := make([]string, 0, len(ips))
-	for _, ip := range ips {
+	ordered := orderCandidates(ips)
+	results := make([]string, 0, len(ordered))
+	for _, ip := range ordered {
 		s := ip.String()
-		if seen[s] {
-			continue
-		}
-		seen[s] = true
 		if port != "" {
 			s = net.JoinHostPort(s, port)
 		}
 		results = append(results, s)
 	}
 	return results, nil
+}
+
+// WithDefaultPort returns endpoint as host:port, adding port when endpoint has
+// none. Bare and bracketed IPv6 literals ("2001:db8::1", "[2001:db8::1]") get
+// the port too; checking for a ":" would take them as already having one.
+func WithDefaultPort(endpoint string, port int) string {
+	if _, _, err := net.SplitHostPort(endpoint); err == nil {
+		return endpoint
+	}
+	host := strings.TrimSuffix(strings.TrimPrefix(endpoint, "["), "]")
+	return net.JoinHostPort(host, strconv.Itoa(port))
 }
 
 // ResolveDomainAll is ResolveDomainAllUpstream using only the system/platform
@@ -235,31 +268,32 @@ func FindAvailableUDPPort(minPort, maxPort uint16) (uint16, error) {
 	return 0, fmt.Errorf("no available consecutive UDP ports found in range %d-%d", minPort, maxPort)
 }
 
-func FixKey(key string) string {
-	// Remove any whitespace
-	key = strings.TrimSpace(key)
-
-	// Decode from base64
-	decoded, err := base64.StdEncoding.DecodeString(key)
+// FixKey converts a base64 WireGuard key to the hex form used by the UAPI.
+// It returns an error if the key is not valid base64 or not 32 bytes long.
+func FixKey(key string) (string, error) {
+	decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(key))
 	if err != nil {
-		logger.Fatal("Error decoding base64: %v", err)
+		return "", fmt.Errorf("decode base64 key: %w", err)
 	}
-
-	// Convert to hex
-	return hex.EncodeToString(decoded)
+	if len(decoded) != wgKeyLen {
+		return "", fmt.Errorf("invalid key length: got %d bytes, want %d", len(decoded), wgKeyLen)
+	}
+	return hex.EncodeToString(decoded), nil
 }
 
-// this is the opposite of FixKey
-func UnfixKey(hexKey string) string {
-	// Decode from hex
+// UnfixKey is the opposite of FixKey: it converts a hex UAPI key to base64.
+func UnfixKey(hexKey string) (string, error) {
 	decoded, err := hex.DecodeString(hexKey)
 	if err != nil {
-		logger.Fatal("Error decoding hex: %v", err)
+		return "", fmt.Errorf("decode hex key: %w", err)
 	}
-
-	// Convert to base64
-	return base64.StdEncoding.EncodeToString(decoded)
+	if len(decoded) != wgKeyLen {
+		return "", fmt.Errorf("invalid key length: got %d bytes, want %d", len(decoded), wgKeyLen)
+	}
+	return base64.StdEncoding.EncodeToString(decoded), nil
 }
+
+const wgKeyLen = 32
 
 func MapToWireGuardLogLevel(level logger.LogLevel) int {
 	switch level {

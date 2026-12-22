@@ -8,6 +8,7 @@ import (
 	"net/netip"
 
 	"github.com/fosrl/newt/logger"
+	"golang.org/x/sys/windows"
 	"golang.zx2c4.com/wireguard/windows/tunnel/winipcfg"
 )
 
@@ -60,6 +61,53 @@ func configureWindows(interfaceName string, ip net.IP, ipNet *net.IPNet) error {
 	// }
 
 	return nil
+}
+
+// configureWindowsIPInterface sets the MTU on the adapter and turns off router
+// discovery, DHCPv6 and duplicate address detection, none of which apply to a
+// tunnel. Without it the adapter keeps the Wintun default MTU of 65535.
+// Failures are only logged because the tunnel still passes traffic without
+// these settings.
+func configureWindowsIPInterface(interfaceName string, mtu int) {
+	iface, err := net.InterfaceByName(interfaceName)
+	if err != nil {
+		logger.Warn("Failed to get interface %s: %v", interfaceName, err)
+		return
+	}
+
+	luid, err := winipcfg.LUIDFromIndex(uint32(iface.Index))
+	if err != nil {
+		logger.Warn("Failed to get LUID for interface %s: %v", interfaceName, err)
+		return
+	}
+
+	for _, family := range []winipcfg.AddressFamily{windows.AF_INET, windows.AF_INET6} {
+		name := "IPv4"
+		if family == windows.AF_INET6 {
+			name = "IPv6"
+		}
+
+		ipif, err := luid.IPInterface(family)
+		if err != nil {
+			// The host may have this address family disabled
+			logger.Debug("No %s settings for interface %s: %v", name, interfaceName, err)
+			continue
+		}
+
+		ipif.RouterDiscoveryBehavior = winipcfg.RouterDiscoveryDisabled
+		ipif.DadTransmits = 0
+		ipif.ManagedAddressConfigurationSupported = false
+		ipif.OtherStatefulConfigurationSupported = false
+
+		// Windows rejects an IPv6 MTU below 1280
+		if mtu > 0 && (family == windows.AF_INET || mtu >= 1280) {
+			ipif.NLMTU = uint32(mtu)
+		}
+
+		if err := ipif.Set(); err != nil {
+			logger.Warn("Failed to set %s settings on interface %s: %v", name, interfaceName, err)
+		}
+	}
 }
 
 func removeWindowsAddress(interfaceName string, ip net.IP, ipNet *net.IPNet) error {
