@@ -442,6 +442,7 @@ func (c *Client) getToken() (string, error) {
 	client := &http.Client{}
 	if tlsConfig != nil {
 		client.Transport = &http.Transport{
+			Proxy: http.ProxyFromEnvironment,
 			TLSClientConfig: tlsConfig,
 		}
 	}
