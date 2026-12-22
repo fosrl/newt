@@ -7,15 +7,13 @@ name: Mirror Base Images (Docker Hub to GHCR)
 # forks) need no secrets.
 #
 # The tags to mirror are read from the Dockerfiles themselves: any reference to
-# ghcr.io/<owner>/{golang,alpine}:<tag> is copied from
+# ghcr.io/<owner>/<repo>/{golang,alpine}:<tag> is copied from
 # docker.io/library/{golang,alpine}:<tag>. Bumping a version in a Dockerfile and
 # pushing it mirrors the new tag automatically. The daily run picks up upstream
 # rebuilds (OS security patches) of the same tag.
 #
-# NOTE: the ghcr.io/<owner>/golang and ghcr.io/<owner>/alpine packages are shared
-# by the olm, newt and cli repos. The first push creates them as private. Once,
-# in the org's package settings, make both public and give all three repos write
-# access under "Manage Actions access".
+# The packages are per repository (ghcr.io/<owner>/<repo>/...), so this repo's
+# GITHUB_TOKEN can push to them without any package settings changes.
 
 permissions:
   contents: read
@@ -41,7 +39,7 @@ concurrency:
 
 env:
   SOURCE_REPO: docker.io/library
-  DEST_REPO: ghcr.io/${{ github.repository_owner }}
+  DEST_REPO: ghcr.io/${{ github.repository }}
 
 jobs:
   mirror:
