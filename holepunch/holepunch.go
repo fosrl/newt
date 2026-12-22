@@ -69,6 +69,23 @@ const defaultSendHolepunchIntervalMin = 1 * time.Second
 // server recorded from the last hole punch - stays the same between punches.
 const natKeepaliveInterval = 20 * time.Second
 
+// exitNodeResolveTTL bounds how long runMultipleExitNodes reuses its
+// startup resolution of exit-node hostnames. DNS answers (and the
+// records behind failover/migration) change well past any single
+// lookup's lifetime; without periodic re-resolution the manager keeps
+// punching the originally resolved IP forever (#355). Matches the
+// tester.go address-cache TTL.
+const exitNodeResolveTTL = 5 * time.Minute
+
+// shouldRefreshResolution reports whether cached exit-node resolutions
+// are stale enough to re-resolve: TTL elapsed, or nothing resolved yet.
+func shouldRefreshResolution(resolvedAt time.Time, now time.Time, resolvedCount int) bool {
+	if resolvedCount == 0 {
+		return true
+	}
+	return now.Sub(resolvedAt) >= exitNodeResolveTTL
+}
+
 // natKeepalivePacket only exists to keep the NAT mapping alive, so it is much
 // cheaper for the exit node than a hole punch. Gerbil drops it on sight; older
 // gerbils fail to parse the ephemeral key and drop it silently before doing
@@ -555,6 +572,7 @@ func (m *Manager) runMultipleExitNodes() {
 	}
 
 	resolvedNodes := resolveNodes()
+	resolvedAt := time.Now()
 
 	if len(resolvedNodes) == 0 {
 		logger.Info("No exit nodes available yet, waiting for nodes to be added")
@@ -587,6 +605,7 @@ func (m *Manager) runMultipleExitNodes() {
 			// Re-resolve exit nodes when update is signaled
 			logger.Info("Refreshing exit nodes for hole punching")
 			resolvedNodes = resolveNodes()
+			resolvedAt = time.Now()
 			if len(resolvedNodes) == 0 {
 				logger.Warn("No exit nodes available after refresh")
 			} else {
@@ -620,6 +639,16 @@ func (m *Manager) runMultipleExitNodes() {
 				}
 			}
 		case <-ticker.C:
+			// Re-resolve when the cached answers are stale, so a DNS
+			// change (failover, migration, external-dns update) takes
+			// effect without restarting newt (#355).
+			if shouldRefreshResolution(resolvedAt, time.Now(), len(resolvedNodes)) {
+				refreshed := resolveNodes()
+				if len(refreshed) > 0 {
+					resolvedNodes = refreshed
+				}
+				resolvedAt = time.Now()
+			}
 			// Send hole punch to all exit nodes (if any are available)
 			if len(resolvedNodes) > 0 {
 				for _, node := range resolvedNodes {
