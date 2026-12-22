@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -80,4 +81,58 @@ func splitHostPort(t *testing.T, rawURL string) (string, int) {
 		t.Fatalf("bad port in %q: %v", rawURL, err)
 	}
 	return hp[:i], port
+}
+
+func TestCallbackWhenLastErrorChangesWhileUnhealthy(t *testing.T) {
+	var statusCode atomic.Int32
+	statusCode.Store(http.StatusInternalServerError)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(int(statusCode.Load()))
+	}))
+	defer srv.Close()
+
+	host, port := splitHostPort(t, srv.URL)
+
+	calls := make(chan map[int]*Target, 10)
+	m := NewMonitor(func(targets map[int]*Target) { calls <- targets }, false)
+	defer m.Stop()
+
+	cfg := Config{
+		ID: 1, Enabled: true, Mode: "http", Scheme: "http",
+		Hostname: host, Port: port, Path: "/", Method: "GET", Status: 200,
+		Interval: 1, UnhealthyInterval: 1, Timeout: 2,
+		HealthyThreshold: 1, UnhealthyThreshold: 1,
+	}
+	if err := m.AddTarget(cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	next := func() map[int]*Target {
+		t.Helper()
+		select {
+		case targets := <-calls:
+			return targets
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for health check callback")
+			return nil
+		}
+	}
+
+	first := next()
+	if first[1].Status != StatusUnhealthy {
+		t.Fatalf("expected unhealthy after first check, got %s", first[1].Status)
+	}
+	if !strings.Contains(first[1].LastError, "500") {
+		t.Fatalf("expected last error to mention 500, got %q", first[1].LastError)
+	}
+
+	statusCode.Store(http.StatusNotFound)
+
+	second := next()
+	if second[1].Status != StatusUnhealthy {
+		t.Fatalf("expected still unhealthy after error change, got %s", second[1].Status)
+	}
+	if !strings.Contains(second[1].LastError, "404") {
+		t.Fatalf("expected last error to mention 404, got %q", second[1].LastError)
+	}
 }
