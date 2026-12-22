@@ -274,42 +274,25 @@ func (c *Client) Close() error {
 
 // SendMessage sends a message through the WebSocket connection
 func (c *Client) SendMessage(messageType string, data interface{}) error {
-	if c.conn == nil {
-		return fmt.Errorf("not connected")
-	}
-
-	msg := WSMessage{
-		Type: messageType,
-		Data: data,
-	}
-
 	logger.Debug("Sending message: %s, data: %+v", messageType, data)
-
-	c.writeMux.Lock()
-	defer c.writeMux.Unlock()
-	if err := c.conn.SetWriteDeadline(time.Now().Add(writeDeadline)); err != nil {
-		return err
-	}
-	if err := c.conn.WriteJSON(msg); err != nil {
-		return err
-	}
-	telemetry.IncWSMessage(c.metricsContext(), "out", "text")
-	return nil
+	return c.writeMessage(WSMessage{Type: messageType, Data: data})
 }
 
-// SendMessage sends a message through the WebSocket connection
+// SendMessageNoLog sends a message through the WebSocket connection without logging it
 func (c *Client) SendMessageNoLog(messageType string, data interface{}) error {
+	return c.writeMessage(WSMessage{Type: messageType, Data: data})
+}
+
+// writeMessage checks the connection under writeMux, the lock reconnect holds
+// while it clears c.conn. Checking before taking the lock let a sender (the
+// periodic bandwidth report, say) pass the check, lose the race to reconnect,
+// and then dereference a nil *websocket.Conn in SetWriteDeadline.
+func (c *Client) writeMessage(msg WSMessage) error {
+	c.writeMux.Lock()
+	defer c.writeMux.Unlock()
 	if c.conn == nil {
 		return fmt.Errorf("not connected")
 	}
-
-	msg := WSMessage{
-		Type: messageType,
-		Data: data,
-	}
-
-	c.writeMux.Lock()
-	defer c.writeMux.Unlock()
 	if err := c.conn.SetWriteDeadline(time.Now().Add(writeDeadline)); err != nil {
 		return err
 	}
