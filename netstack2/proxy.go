@@ -127,9 +127,10 @@ type natState struct {
 }
 
 // natLingerTimeout is how long a closed TCP connection keeps its NAT state.
-// The last FIN/ACK exchange (and any retransmission) happens after the
-// handler returns and still has to be translated. A new connection on the same
-// tuple does not wait for it: its SYN is resolved afresh.
+// The client's last ACK (and any retransmission) arrives after the handler
+// returns. Without the state it would be resolved again and leave an entry that
+// no handler releases. A new connection on the same tuple does not wait for
+// this: its SYN is resolved afresh.
 const natLingerTimeout = 2 * time.Minute
 
 // ProxyHandler handles packet injection and extraction for promiscuous mode

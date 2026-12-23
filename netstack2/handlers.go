@@ -166,8 +166,8 @@ func (h *TCPHandler) handleTCPConn(netstackConn *gonet.TCPConn, id stack.Transpo
 
 	defer netstackConn.Close()
 
-	// Release this connection's NAT state some time after it closes: the
-	// closing packets that follow still need it.
+	// Release this connection's NAT state some time after it closes, so that
+	// late closing packets do not create it again.
 	if h.proxyHandler != nil {
 		if entry := h.proxyHandler.connectionState(srcIP, srcPort, dstIP, dstPort, uint8(tcp.ProtocolNumber)); entry != nil {
 			defer time.AfterFunc(natLingerTimeout, func() { h.proxyHandler.releaseConnectionState(entry) })
