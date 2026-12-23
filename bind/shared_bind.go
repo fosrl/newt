@@ -43,6 +43,10 @@ const (
 	MagicTestResponseLen = 17 + MagicPacketDataLen // len("PANGOLIN_TEST_RSP") + 8
 )
 
+// udpWriteTimeout bounds a single send on the physical socket. A full send
+// buffer drains in milliseconds; a send still waiting after this is stuck.
+const udpWriteTimeout = time.Second
+
 // PacketSource identifies where a packet came from
 type PacketSource uint8
 
@@ -123,6 +127,10 @@ type SharedBind struct {
 
 	// Channels for receiving data
 	recvFuncs []wgConn.ReceiveFunc
+
+	// Serializes writes to udpConn, so that the write deadline set for one
+	// packet cannot be extended by the next sender (see writeUDP)
+	writeMu sync.Mutex
 
 	// Port binding information
 	port uint16
@@ -459,12 +467,30 @@ func (b *SharedBind) WriteToUDP(data []byte, addr *net.UDPAddr) (int, error) {
 	}
 
 	if addr == nil {
-		return conn.WriteToUDP(data, addr)
+		return b.writeUDP(conn, data, addr)
 	}
 	if ap := addr.AddrPort(); ap.IsValid() {
 		if dst := physicalDest(conn, ap); dst != ap {
-			return conn.WriteToUDP(data, net.UDPAddrFromAddrPort(dst))
+			return b.writeUDP(conn, data, net.UDPAddrFromAddrPort(dst))
 		}
+	}
+	return b.writeUDP(conn, data, addr)
+}
+
+// writeUDP sends one packet on the physical socket, waiting at most
+// udpWriteTimeout for it to become writable.
+//
+// Without a deadline, a send that got EAGAIN waits for a writability event
+// while holding the socket's write lock. On macOS that event can fail to
+// arrive, and then every other sender blocks for good: WireGuard, hole
+// punching, and through a message handler the control websocket's read pump.
+// Losing the packet instead is what UDP allows, and the next send recovers.
+func (b *SharedBind) writeUDP(conn *net.UDPConn, data []byte, addr *net.UDPAddr) (int, error) {
+	b.writeMu.Lock()
+	defer b.writeMu.Unlock()
+
+	if err := conn.SetWriteDeadline(time.Now().Add(udpWriteTimeout)); err != nil {
+		return 0, err
 	}
 	return conn.WriteToUDP(data, addr)
 }
@@ -805,7 +831,7 @@ func (b *SharedBind) handleMagicPacket(data []byte, addr *net.UDPAddr) bool {
 		b.mu.RUnlock()
 
 		if conn != nil {
-			_, _ = conn.WriteToUDP(response, addr)
+			_, _ = b.writeUDP(conn, response, addr)
 		}
 
 		return true
@@ -903,7 +929,7 @@ func (b *SharedBind) Send(bufs [][]byte, ep wgConn.Endpoint) error {
 
 	// Send all buffers to the destination
 	for _, buf := range bufs {
-		_, err := conn.WriteToUDP(buf, destAddr)
+		_, err := b.writeUDP(conn, buf, destAddr)
 		if err != nil {
 			return err
 		}
