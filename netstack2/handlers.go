@@ -166,11 +166,12 @@ func (h *TCPHandler) handleTCPConn(netstackConn *gonet.TCPConn, id stack.Transpo
 
 	defer netstackConn.Close()
 
-	// Release this connection's NAT state once it fully closes, so a rule
-	// change (e.g. RewriteTo) takes effect for the next connection on this
-	// tuple instead of being masked by a stale cached resolution forever.
+	// Release this connection's NAT state some time after it closes: the
+	// closing packets that follow still need it.
 	if h.proxyHandler != nil {
-		defer h.proxyHandler.releaseConnectionState(srcIP, srcPort, dstIP, dstPort, uint8(tcp.ProtocolNumber))
+		if entry := h.proxyHandler.connectionState(srcIP, srcPort, dstIP, dstPort, uint8(tcp.ProtocolNumber)); entry != nil {
+			defer time.AfterFunc(natLingerTimeout, func() { h.proxyHandler.releaseConnectionState(entry) })
+		}
 	}
 
 	logger.Info("TCP Forwarder: Handling connection %s:%d -> %s:%d", srcIP, srcPort, dstIP, dstPort)
@@ -326,7 +327,8 @@ func (h *UDPHandler) handleUDPConn(netstackConn *gonet.UDPConn, id stack.Transpo
 	// idle timeout), so a rule change takes effect for the next session on
 	// this tuple instead of being masked by a stale cached resolution.
 	if h.proxyHandler != nil {
-		defer h.proxyHandler.releaseConnectionState(srcIP, srcPort, dstIP, dstPort, uint8(udp.ProtocolNumber))
+		entry := h.proxyHandler.connectionState(srcIP, srcPort, dstIP, dstPort, uint8(udp.ProtocolNumber))
+		defer h.proxyHandler.releaseConnectionState(entry)
 	}
 
 	logger.Info("UDP Forwarder: Handling connection %s:%d -> %s:%d", srcIP, srcPort, dstIP, dstPort)
