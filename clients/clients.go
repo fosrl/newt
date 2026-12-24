@@ -135,6 +135,7 @@ type WireGuardService struct {
 	// Shared bind and holepunch manager
 	sharedBind         *bind.SharedBind
 	holePunchManager   *holepunch.Manager
+	peerPuncher        *holepunch.PeerPuncher
 	useNativeInterface bool
 	// SSH server running on the clients' netstack
 	sshServer     *sshServerHandle
@@ -221,12 +222,14 @@ func NewWireGuardService(interfaceName string, port uint16, mtu int, host string
 
 	// Create the holepunch manager
 	service.holePunchManager = holepunch.NewManager(sharedBind, newtId, "newt", key.PublicKey().String(), nil)
+	service.peerPuncher = holepunch.NewPeerPuncher(sharedBind)
 
 	// Register websocket handlers
 	wsClient.RegisterHandler("newt/wg/receive-config", service.handleConfig)
 	wsClient.RegisterHandler("newt/wg/peer/add", service.handleAddPeer)
 	wsClient.RegisterHandler("newt/wg/peer/remove", service.handleRemovePeer)
 	wsClient.RegisterHandler("newt/wg/peer/update", service.handleUpdatePeer)
+	wsClient.RegisterHandler("newt/wg/peer/punch", service.handlePunchPeer)
 	wsClient.RegisterHandler("newt/wg/targets/add", service.handleAddTarget)
 	wsClient.RegisterHandler("newt/wg/targets/remove", service.handleRemoveTarget)
 	wsClient.RegisterHandler("newt/wg/targets/update", service.handleUpdateTarget)
@@ -1395,6 +1398,35 @@ func (s *WireGuardService) handleUpdatePeer(msg websocket.WSMessage) {
 	}
 
 	logger.Info("Peer %s updated successfully", request.PublicKey)
+}
+
+// handlePunchPeer opens this side's NAT towards relayed clients that are about
+// to test whether they can connect directly. Nothing is sent to a relayed
+// client's own endpoint otherwise, so the NAT would drop its test packets.
+func (s *WireGuardService) handlePunchPeer(msg websocket.WSMessage) {
+	jsonData, err := json.Marshal(msg.Data)
+	if err != nil {
+		logger.Info("Error marshaling data: %v", err)
+		return
+	}
+
+	var request struct {
+		Peers []struct {
+			PublicKey string `json:"publicKey"`
+			Endpoint  string `json:"endpoint"`
+		} `json:"peers"`
+	}
+	if err := json.Unmarshal(jsonData, &request); err != nil {
+		logger.Info("Error unmarshaling punch data: %v", err)
+		return
+	}
+
+	for _, peer := range request.Peers {
+		logger.Debug("Hole punching relayed peer %s at %s", peer.PublicKey, peer.Endpoint)
+		if err := s.peerPuncher.Punch(peer.Endpoint); err != nil {
+			logger.Warn("Cannot hole punch peer %s: %v", peer.PublicKey, err)
+		}
+	}
 }
 
 func (s *WireGuardService) periodicBandwidthCheck() {
