@@ -555,9 +555,19 @@ func (pm *ProxyManager) Stop() error {
 func (pm *ProxyManager) startTarget(proto, listenIP string, port int, targetAddr string) error {
 	switch proto {
 	case "tcp":
+		// Reject a second listener on a port this manager already serves.
+		// The reusable netstack listener below would otherwise allow it.
+		for _, existing := range pm.listeners {
+			if addr, ok := existing.Addr().(*net.TCPAddr); ok && addr.Port == port {
+				return fmt.Errorf("tcp listener already active on port %d", port)
+			}
+		}
+
 		var listener net.Listener
 		if pm.tnet != nil {
-			l, err := pm.tnet.ListenTCP(&net.TCPAddr{Port: port})
+			// Reusable so the port can be rebound while connections accepted
+			// on a previous listener are still open (see netstack2).
+			l, err := pm.tnet.ListenTCPReusable(&net.TCPAddr{Port: port})
 			if err != nil {
 				return fmt.Errorf("failed to create TCP listener: %v", err)
 			}

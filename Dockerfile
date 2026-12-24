@@ -1,5 +1,7 @@
 # FROM golang:1.25-alpine AS builder
-FROM public.ecr.aws/docker/library/golang:1.26-alpine AS builder
+# Mirrors of docker.io/library images, kept in sync by
+# .github/workflows/mirror-images.yml (avoids Docker Hub / ECR pull rate limits)
+FROM ghcr.io/fosrl/golang:1.26-alpine AS builder
 
 # Install git and ca-certificates
 RUN apk --no-cache add ca-certificates git tzdata
@@ -20,7 +22,7 @@ COPY . .
 ARG VERSION=dev
 RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w -X main.newtVersion=${VERSION}" -o /newt
 
-FROM public.ecr.aws/docker/library/alpine:3.23 AS runner
+FROM ghcr.io/fosrl/alpine:3.23 AS runner
 
 RUN apk --no-cache add ca-certificates tzdata iputils
 
