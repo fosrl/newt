@@ -149,3 +149,29 @@ func RouteFamilies() Families {
 	_, f.IPv6 = probeRoute(familyProbeIPv6)
 	return f
 }
+
+// IPv6Source returns the local address this host currently sends internet
+// traffic from over IPv6, if it has an IPv6 route.
+func IPv6Source() (netip.Addr, bool) {
+	return probeRoute(familyProbeIPv6)
+}
+
+// IsPublicIPv6 reports whether addr is an IPv6 address other hosts on the
+// internet could reach: not a private (fc00::/7), link-local or IPv4-mapped
+// one, and not an IPv4 address behind the well-known NAT64 prefix.
+func IsPublicIPv6(addr netip.Addr) bool {
+	return addr.Is6() && !addr.Is4In6() && addr.IsGlobalUnicast() && !addr.IsPrivate() &&
+		!nat64WellKnownPrefix.Contains(addr)
+}
+
+var nat64WellKnownPrefix = netip.MustParsePrefix("64:ff9b::/96")
+
+// sharedIPv4Prefix is 100.64.0.0/10 (RFC 6598), used behind carrier-grade NAT.
+var sharedIPv4Prefix = netip.MustParsePrefix("100.64.0.0/10")
+
+// IsPublicIPv4 reports whether addr is an IPv4 address other hosts on the
+// internet could reach.
+func IsPublicIPv4(addr netip.Addr) bool {
+	return addr.Is4() && addr.IsGlobalUnicast() && !addr.IsPrivate() &&
+		!sharedIPv4Prefix.Contains(addr) && !translatedIPv4Prefix.Contains(addr)
+}

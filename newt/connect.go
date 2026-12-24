@@ -162,7 +162,7 @@ func (n *Newt) handleConnect(ctx context.Context, msg websocket.WSMessage) {
 		relayPort = 21820
 	}
 
-	n.clientsHandleNewtConnection(n.wgData.PublicKey, resolvedEndpoint, relayPort)
+	n.clientsHandleNewtConnection(n.wgData.PublicKey, resolvedEndpoint, host, relayPort)
 
 	wgConfig := fmt.Sprintf(`private_key=%s
 public_key=%s

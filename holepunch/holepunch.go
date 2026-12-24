@@ -23,6 +23,10 @@ type ExitNode struct {
 	RelayPort uint16 `json:"relayPort"`
 	PublicKey string `json:"publicKey"`
 	SiteIds   []int  `json:"siteIds,omitempty"`
+	// Hostname is the name Endpoint was resolved from, for a caller that has
+	// to punch one particular address. It is only used to find the exit
+	// node's IPv6 address (see PublicIPv6Endpoint).
+	Hostname string `json:"-"`
 }
 
 // Manager handles UDP hole punching operations
@@ -44,6 +48,9 @@ type Manager struct {
 	// names again every time. Keyed by endpoint and relay port.
 	triggerAddrCache   map[string]cachedExitNodeAddrs
 	triggerAddrCacheMu sync.Mutex
+
+	// reflectMu allows one address reflection at a time (see ipv6.go)
+	reflectMu sync.Mutex
 
 	// disabled, when true, makes Start/StartMultipleExitNodes/TriggerHolePunch
 	// no-ops so no UDP hole punch packet is ever sent - e.g. a user-configured

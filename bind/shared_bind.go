@@ -30,6 +30,15 @@ var (
 	// MagicTestResponse is the prefix for a test response packet
 	// Format: PANGOLIN_TEST_RSP + 8 bytes echoed from request
 	MagicTestResponse = []byte("PANGOLIN_TEST_RSP")
+
+	// ReflectRequest is the prefix of a request asking gerbil which address
+	// it sees this socket at. It is shaped like a hole punch with an invalid
+	// key, which gerbils that don't know it drop silently.
+	ReflectRequest = []byte(`{"ephemeralPublicKey":"reflect",`)
+
+	// ReflectResponse is the prefix of gerbil's reply
+	// Format: PANGOLIN_ADDR_RSP + 8 bytes echoed from request + ip:port
+	ReflectResponse = []byte("PANGOLIN_ADDR_RSP")
 )
 
 const (
@@ -147,6 +156,9 @@ type SharedBind struct {
 	// Callback for magic test responses (used for holepunch testing)
 	magicResponseCallback atomic.Pointer[func(addr netip.AddrPort, echoData []byte)]
 
+	// Callback for gerbil's replies to a ReflectRequest
+	reflectCallback atomic.Pointer[ReflectCallback]
+
 	// Rebinding state - used to keep receive goroutines alive during socket transition
 	rebinding     bool       // true when socket is being replaced
 	rebindingCond *sync.Cond // signaled when rebind completes
@@ -154,6 +166,26 @@ type SharedBind struct {
 
 // MagicResponseCallback is the function signature for magic packet response callbacks
 type MagicResponseCallback func(addr netip.AddrPort, echoData []byte)
+
+// ReflectCallback receives gerbil's reply to a ReflectRequest: the gerbil address
+// it came from, the echoed id and the ip:port gerbil saw. It runs on the receive
+// path, so it must not block.
+type ReflectCallback func(from netip.AddrPort, id []byte, seen string)
+
+// SetReflectCallback sets the function that receives replies to a ReflectRequest.
+func (b *SharedBind) SetReflectCallback(callback ReflectCallback) {
+	b.reflectCallback.Store(&callback)
+}
+
+// SupportsIPv6 reports whether the socket can send and receive IPv6.
+func (b *SharedBind) SupportsIPv6() bool {
+	conn := b.GetUDPConn()
+	if conn == nil {
+		return false
+	}
+	addr, ok := conn.LocalAddr().(*net.UDPAddr)
+	return ok && addr.IP.To4() == nil
+}
 
 // New creates a new SharedBind from an existing UDP connection.
 // The SharedBind takes ownership of the connection and will close it
@@ -769,7 +801,7 @@ func (b *SharedBind) receiveIPv4Simple(conn *net.UDPConn, bufs [][]byte, sizes [
 }
 
 // IsMagicPacket reports whether payload is one of our connectivity-test magic
-// packets (a MagicTestRequest or MagicTestResponse). These packets are meant to
+// packets (a MagicTestRequest, MagicTestResponse or ReflectRequest). These packets are meant to
 // travel directly between physical UDP sockets and must never be encapsulated by
 // WireGuard - e.g. if OS routing mistakenly sends one into a WireGuard TUN
 // interface (because the destination falls inside a routed tunnel subnet), it
@@ -782,7 +814,8 @@ func IsMagicPacket(payload []byte) bool {
 	if len(payload) >= MagicTestResponseLen && bytes.HasPrefix(payload, MagicTestResponse) {
 		return true
 	}
-	return false
+	// Through the tunnel, gerbil would see the exit node's address
+	return bytes.HasPrefix(payload, ReflectRequest)
 }
 
 // handleMagicPacket checks if the packet is a magic test packet and responds if so.
@@ -826,6 +859,14 @@ func (b *SharedBind) handleMagicPacket(data []byte, addr *net.UDPAddr) bool {
 			logger.Debug("Magic response received but no callback registered")
 		}
 
+		return true
+	}
+
+	if len(data) > len(ReflectResponse)+MagicPacketDataLen && bytes.HasPrefix(data, ReflectResponse) {
+		if callback := b.reflectCallback.Load(); callback != nil {
+			rest := data[len(ReflectResponse):]
+			(*callback)(peerAddrPort(addr), bytes.Clone(rest[:MagicPacketDataLen]), string(rest[MagicPacketDataLen:]))
+		}
 		return true
 	}
 

@@ -5,11 +5,13 @@ import (
 	"net"
 	"net/netip"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 
 	"github.com/fosrl/newt/logger"
+	"github.com/fosrl/newt/util"
 )
 
 // Interface name patterns used to rank candidate local endpoints. Interfaces
@@ -240,4 +242,32 @@ func MergeLocalEndpoints(discovered []string, extra []string, port uint16) []str
 		add(ep)
 	}
 	return merged
+}
+
+// AddPublicEndpoints adds this host's public endpoints to the discovered ones:
+// ipv6, the address peers see it at over IPv6, and mapped, an address the router
+// forwards to it. Either may be invalid if there is none.
+//
+// ipv6 goes before the host's other public IPv6 addresses. Replies are sent from
+// that address, so a peer that tries another one may have its firewall drop the
+// answer. mapped goes last, since it only helps peers outside the local network.
+func AddPublicEndpoints(discovered []string, ipv6, mapped netip.AddrPort) []string {
+	endpoints := slices.Clone(discovered)
+	if ipv6.IsValid() {
+		endpoints = slices.DeleteFunc(endpoints, func(ep string) bool { return ep == ipv6.String() })
+		at := slices.IndexFunc(endpoints, isPublicIPv6Endpoint)
+		if at < 0 {
+			at = len(endpoints)
+		}
+		endpoints = slices.Insert(endpoints, at, ipv6.String())
+	}
+	if mapped.IsValid() && !slices.Contains(endpoints, mapped.String()) {
+		endpoints = append(endpoints, mapped.String())
+	}
+	return endpoints
+}
+
+func isPublicIPv6Endpoint(endpoint string) bool {
+	ap, err := netip.ParseAddrPort(endpoint)
+	return err == nil && util.IsPublicIPv6(ap.Addr())
 }
