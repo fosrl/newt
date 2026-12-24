@@ -74,6 +74,7 @@ type fileSettings struct {
 
 	DisableClients            *bool   `json:"disableClients"`
 	DisableSSH                *bool   `json:"disableSsh"`
+	DisablePortMapping        *bool   `json:"disablePortMapping"`
 	EnableTCPRACK             *bool   `json:"enableTcpRack"`
 	EnforceHealthcheckCert    *bool   `json:"enforceHcCert"`
 	HealthFile                *string `json:"healthFile"`
@@ -404,6 +405,7 @@ func Load(opts Options) (newtpkg.Config, error) {
 
 		applyBool(&cfg.DisableClients, fileCfg.DisableClients, "disable-clients", sources, sourceFile)
 		applyBool(&cfg.DisableSSH, fileCfg.DisableSSH, "disable-ssh", sources, sourceFile)
+		applyBool(&cfg.DisablePortMapping, fileCfg.DisablePortMapping, "disable-port-mapping", sources, sourceFile)
 		applyBool(&cfg.EnableTCPRACK, fileCfg.EnableTCPRACK, "enable-tcp-rack", sources, sourceFile)
 		applyBool(&cfg.EnforceHealthcheckCert, fileCfg.EnforceHealthcheckCert, "enforce-hc-cert", sources, sourceFile)
 		applyStr(&cfg.HealthFile, fileCfg.HealthFile, "health-file", sources, sourceFile)
@@ -479,6 +481,7 @@ func Load(opts Options) (newtpkg.Config, error) {
 
 	applyEnvBool(&cfg.DisableClients, "DISABLE_CLIENTS", "disable-clients", sources)
 	applyEnvBool(&cfg.DisableSSH, "DISABLE_SSH", "disable-ssh", sources)
+	applyEnvBool(&cfg.DisablePortMapping, "DISABLE_PORT_MAPPING", "disable-port-mapping", sources)
 	applyEnvBool(&cfg.EnableTCPRACK, "ENABLE_TCP_RACK", "enable-tcp-rack", sources)
 	applyEnvBool(&cfg.EnforceHealthcheckCert, "ENFORCE_HC_CERT", "enforce-hc-cert", sources)
 	applyEnvStr(&cfg.HealthFile, "HEALTH_FILE", "health-file", sources)
@@ -542,6 +545,7 @@ func Load(opts Options) (newtpkg.Config, error) {
 	origUpdown, origInterface, origPort := cfg.UpdownScript, cfg.InterfaceName, portStr
 	origNative, origNativeMain, origInterfaceMain := cfg.UseNativeInterface, cfg.UseNativeMainInterface, cfg.NativeMainInterfaceName
 	origDisableClients, origDisableSSH, origEnforceHC := cfg.DisableClients, cfg.DisableSSH, cfg.EnforceHealthcheckCert
+	origDisablePortMapping := cfg.DisablePortMapping
 	origKubernetes, origKubernetesNamespace, origKubeconfig := cfg.Kubernetes, cfg.KubernetesNamespace, cfg.Kubeconfig
 	origKubernetesOwnNamespace := cfg.KubernetesOwnNamespace
 	origDockerSocket, origPingInterval, origPingTimeout := cfg.DockerSocket, pingIntervalStr, pingTimeoutStr
@@ -575,6 +579,7 @@ func Load(opts Options) (newtpkg.Config, error) {
 	fs.StringVar(&cfg.NativeMainInterfaceName, "interface-main", cfg.NativeMainInterfaceName, "Name of the native main tunnel WireGuard interface (used with --native-main)")
 	fs.BoolVar(&cfg.DisableClients, "disable-clients", cfg.DisableClients, "Disable clients on the WireGuard interface")
 	fs.BoolVar(&cfg.DisableSSH, "disable-ssh", cfg.DisableSSH, "Disable SSH auth daemon and native SSH mode (remote auth daemon still works)")
+	fs.BoolVar(&cfg.DisablePortMapping, "disable-port-mapping", cfg.DisablePortMapping, "Do not ask the router (PCP, NAT-PMP or UPnP) to forward the port clients connect to directly")
 	fs.BoolVar(&cfg.EnableTCPRACK, "enable-tcp-rack", cfg.EnableTCPRACK, "Turn gVisor's TCP RACK loss detection back on in the netstack tunnels (default: false)")
 	fs.BoolVar(&cfg.EnforceHealthcheckCert, "enforce-hc-cert", cfg.EnforceHealthcheckCert, "Enforce certificate validation for health checks (default: false, accepts any cert)")
 	fs.StringVar(&cfg.DockerSocket, "docker-socket", cfg.DockerSocket, "Path or address to Docker socket (typically unix:///var/run/docker.sock)")
@@ -648,6 +653,7 @@ func Load(opts Options) (newtpkg.Config, error) {
 	markCLI("interface-main", cfg.NativeMainInterfaceName != origInterfaceMain)
 	markCLI("disable-clients", cfg.DisableClients != origDisableClients)
 	markCLI("disable-ssh", cfg.DisableSSH != origDisableSSH)
+	markCLI("disable-port-mapping", cfg.DisablePortMapping != origDisablePortMapping)
 	markCLI("enable-tcp-rack", cfg.EnableTCPRACK != origEnableTCPRACK)
 	markCLI("enforce-hc-cert", cfg.EnforceHealthcheckCert != origEnforceHC)
 	markCLI("docker-socket", cfg.DockerSocket != origDockerSocket)
@@ -811,6 +817,7 @@ func printShowConfig(cfg newtpkg.Config, sources map[string]string, configPath, 
 	fmt.Println("\nFeatures:")
 	fmt.Printf("  disable-clients             = %v [%s]\n", cfg.DisableClients, getSource("disable-clients"))
 	fmt.Printf("  disable-ssh                 = %v [%s]\n", cfg.DisableSSH, getSource("disable-ssh"))
+	fmt.Printf("  disable-port-mapping        = %v [%s]\n", cfg.DisablePortMapping, getSource("disable-port-mapping"))
 	fmt.Printf("  enable-tcp-rack             = %v [%s]\n", cfg.EnableTCPRACK, getSource("enable-tcp-rack"))
 	fmt.Printf("  enforce-hc-cert             = %v [%s]\n", cfg.EnforceHealthcheckCert, getSource("enforce-hc-cert"))
 	fmt.Printf("  health-file                 = %s [%s]\n", mask("health-file", cfg.HealthFile), getSource("health-file"))

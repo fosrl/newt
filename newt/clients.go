@@ -52,6 +52,9 @@ func (n *Newt) setupClients() {
 	n.wgService.SetCredentialStore(n.sshCredStore)
 	n.wgService.SetEnableTCPRACK(n.config.EnableTCPRACK)
 	n.wgService.SetSessionLogger(n.sshSessionLog)
+	if !n.config.DisablePortMapping {
+		n.wgService.StartPortMapping()
+	}
 
 	n.client.OnTokenUpdate(func(token string) {
 		n.wgService.SetToken(token)
@@ -80,7 +83,7 @@ func (n *Newt) setClientsBlocked(v bool) {
 	}
 }
 
-func (n *Newt) clientsHandleNewtConnection(publicKey string, endpoint string, relayPort uint16) {
+func (n *Newt) clientsHandleNewtConnection(publicKey string, endpoint string, hostname string, relayPort uint16) {
 	if !n.ready {
 		return
 	}
@@ -93,7 +96,7 @@ func (n *Newt) clientsHandleNewtConnection(publicKey string, endpoint string, re
 	endpoint = strings.Join(parts[:len(parts)-1], ":")
 
 	if n.wgService != nil {
-		n.wgService.StartHolepunch(publicKey, endpoint, relayPort)
+		n.wgService.StartHolepunch(publicKey, endpoint, hostname, relayPort)
 	}
 }
 

@@ -104,6 +104,7 @@ type WireGuardService struct {
 	interfaceName           string
 	localEndpointInterfaces []string
 	extraLocalEndpoints     []string
+	direct                  directEndpoints
 	mtu                     int
 	client                  *websocket.Client
 	config                  WgConfig
@@ -274,6 +275,8 @@ func (s *WireGuardService) SetEnableTCPRACK(enable bool) {
 }
 
 func (s *WireGuardService) Close() {
+	s.stopDirectEndpoints()
+
 	if s.stopGetConfig != nil {
 		s.stopGetConfig()
 		s.stopGetConfig = nil
@@ -384,8 +387,9 @@ func (s *WireGuardService) SetOnNetstackClose(callback func()) {
 	s.onNetstackClose = callback
 }
 
-// StartHolepunch starts hole punching to a specific endpoint
-func (s *WireGuardService) StartHolepunch(publicKey string, endpoint string, relayPort uint16) {
+// StartHolepunch starts hole punching to a specific endpoint, which hostname
+// was resolved to
+func (s *WireGuardService) StartHolepunch(publicKey string, endpoint string, hostname string, relayPort uint16) {
 	if s.holePunchManager == nil {
 		logger.Warn("Hole punch manager not initialized")
 		return
@@ -399,6 +403,7 @@ func (s *WireGuardService) StartHolepunch(publicKey string, endpoint string, rel
 	hpExitNodes := []holepunch.ExitNode{
 		{
 			Endpoint:  endpoint,
+			Hostname:  hostname,
 			RelayPort: relayPort,
 			PublicKey: publicKey,
 		},
@@ -558,14 +563,10 @@ func (s *WireGuardService) LoadRemoteConfig() error {
 	chainId := generateChainId()
 	s.pendingConfigChainId = chainId
 	s.stopGetConfig = s.client.SendMessageInterval("newt/wg/get-config", map[string]interface{}{
-		"publicKey": s.key.PublicKey().String(),
-		"port":      s.Port,
-		"chainId":   chainId,
-		"localEndpoints": network.MergeLocalEndpoints(
-			network.GetLocalEndpoints(s.Port, s.interfaceName, s.localEndpointInterfaces),
-			s.extraLocalEndpoints,
-			s.Port,
-		),
+		"publicKey":      s.key.PublicKey().String(),
+		"port":           s.Port,
+		"chainId":        chainId,
+		"localEndpoints": s.takeLocalEndpoints(),
 	}, 2*time.Second)
 
 	logger.Debug("Requesting WireGuard configuration from remote server")
@@ -603,6 +604,8 @@ func (s *WireGuardService) handleConfig(msg websocket.WSMessage) {
 
 	s.config = config
 	s.SetCerts(config.Certs)
+	// Runs once the WireGuard device below is reading the shared socket
+	defer s.watchLocalEndpoints()
 
 	if s.stopGetConfig != nil {
 		s.stopGetConfig()
@@ -1400,9 +1403,10 @@ func (s *WireGuardService) handleUpdatePeer(msg websocket.WSMessage) {
 	logger.Info("Peer %s updated successfully", request.PublicKey)
 }
 
-// handlePunchPeer opens this side's NAT towards relayed clients that are about
-// to test whether they can connect directly. Nothing is sent to a relayed
-// client's own endpoint otherwise, so the NAT would drop its test packets.
+// handlePunchPeer opens this side's NAT and firewall towards clients that are
+// about to test whether they can connect directly. Nothing is sent to an endpoint
+// a client isn't using otherwise, so its test packets would be dropped. A client
+// can be listed more than once, with an endpoint for each address family.
 func (s *WireGuardService) handlePunchPeer(msg websocket.WSMessage) {
 	jsonData, err := json.Marshal(msg.Data)
 	if err != nil {
@@ -1422,7 +1426,7 @@ func (s *WireGuardService) handlePunchPeer(msg websocket.WSMessage) {
 	}
 
 	for _, peer := range request.Peers {
-		logger.Debug("Hole punching relayed peer %s at %s", peer.PublicKey, peer.Endpoint)
+		logger.Debug("Hole punching peer %s at %s", peer.PublicKey, peer.Endpoint)
 		if err := s.peerPuncher.Punch(peer.Endpoint); err != nil {
 			logger.Warn("Cannot hole punch peer %s: %v", peer.PublicKey, err)
 		}

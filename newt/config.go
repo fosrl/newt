@@ -43,8 +43,11 @@ type Config struct {
 	UDPProxyIdleTimeout time.Duration
 
 	// Features
-	DisableClients            bool
-	DisableSSH                bool
+	DisableClients bool
+	DisableSSH     bool
+	// DisablePortMapping stops newt from asking the router (PCP, NAT-PMP or
+	// UPnP) to forward the port clients connect to.
+	DisablePortMapping        bool
 	EnableTCPRACK             bool
 	EnforceHealthcheckCert    bool
 	HealthFile                string
