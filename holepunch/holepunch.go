@@ -10,6 +10,7 @@ import (
 
 	"github.com/fosrl/newt/bind"
 	"github.com/fosrl/newt/logger"
+	"github.com/fosrl/newt/tcprelay"
 	"github.com/fosrl/newt/util"
 	"golang.org/x/crypto/chacha20poly1305"
 	"golang.org/x/crypto/curve25519"
@@ -58,6 +59,12 @@ type Manager struct {
 	// traffic, not just change what's reported to the server (which is all it
 	// did before - see https://github.com/fosrl/olm/issues/134).
 	disabled bool
+
+	// UDP check and TCP fallback, see udpcheck.go
+	tcpRelayDisabled bool
+	tcpDialer        tcprelay.Dialer
+	udpBlocked       map[*udpCheck]bool   // the ones whose exit node is reached over TCP
+	udpChecks        map[string]*udpCheck // by endpoint
 
 	sendHolepunchInterval    time.Duration
 	sendHolepunchIntervalMin time.Duration
@@ -349,6 +356,9 @@ func (m *Manager) RefreshAddresses() {
 	m.triggerAddrCache = nil
 	m.triggerAddrCacheMu.Unlock()
 
+	// UDP may work on the new network, or stop working
+	m.kickUDPChecks(true)
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.running && m.updateChan != nil {
@@ -452,6 +462,8 @@ func (m *Manager) TriggerHolePunch() error {
 	}
 	m.mu.Unlock()
 
+	m.kickUDPChecks(false)
+
 	logger.Info("Triggering on-demand hole punch to %d exit nodes", len(currentExitNodes))
 
 	// Send hole punch to all exit nodes
@@ -505,11 +517,12 @@ func (m *Manager) StartMultipleExitNodes(exitNodes []ExitNode) error {
 	m.running = true
 	m.stopChan = make(chan struct{})
 	m.updateChan = make(chan struct{}, 1)
+	stopChan, updateChan := m.stopChan, m.updateChan
 	m.mu.Unlock()
 
 	logger.Debug("Starting UDP hole punch to %d exit nodes with shared bind", len(exitNodes))
 
-	go m.runMultipleExitNodes()
+	go m.runMultipleExitNodes(stopChan, updateChan)
 
 	return nil
 }
@@ -533,6 +546,7 @@ func (m *Manager) Start() error {
 	m.running = true
 	m.stopChan = make(chan struct{})
 	m.updateChan = make(chan struct{}, 1)
+	stopChan, updateChan := m.stopChan, m.updateChan
 	nodeCount := len(m.exitNodes)
 	m.mu.Unlock()
 
@@ -542,17 +556,16 @@ func (m *Manager) Start() error {
 		logger.Info("Starting UDP hole punch with %d exit nodes", nodeCount)
 	}
 
-	go m.runMultipleExitNodes()
+	go m.runMultipleExitNodes(stopChan, updateChan)
 
 	return nil
 }
 
 // runMultipleExitNodes performs hole punching to multiple exit nodes
-func (m *Manager) runMultipleExitNodes() {
+func (m *Manager) runMultipleExitNodes(stopChan, updateChan <-chan struct{}) {
+	checks := newUDPChecks(m)
 	defer func() {
-		m.mu.Lock()
-		m.running = false
-		m.mu.Unlock()
+		checks.stop()
 		logger.Info("UDP hole punch goroutine ended for all exit nodes")
 	}()
 
@@ -589,6 +602,11 @@ func (m *Manager) runMultipleExitNodes() {
 			})
 			logger.Debug("Resolved exit node: %s -> %v", exitNode.Endpoint, remoteAddrs)
 		}
+		current := make(map[string][]*net.UDPAddr, len(resolvedNodes))
+		for _, node := range resolvedNodes {
+			current[node.endpointName] = node.remoteAddrs
+		}
+		checks.update(currentExitNodes, current)
 		return resolvedNodes
 	}
 
@@ -633,10 +651,13 @@ func (m *Manager) runMultipleExitNodes() {
 
 	for {
 		select {
-		case <-m.stopChan:
+		case <-stopChan:
 			logger.Debug("Hole punch stopped by signal")
 			return
-		case <-m.updateChan:
+		case _, ok := <-updateChan:
+			if !ok { // closed by Stop
+				return
+			}
 			// Re-resolve exit nodes when update is signaled
 			logger.Info("Refreshing exit nodes for hole punching")
 			resolvedNodes = resolveNodes()

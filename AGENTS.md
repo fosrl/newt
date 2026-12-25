@@ -1,10 +1,11 @@
 # newt - agent guide
 
 newt is the Pangolin site connector. olm imports packages from this repo
-(`holepunch`, `bind`, `util`, `network`), so changes to them affect clients too.
+(`holepunch`, `bind`, `tcprelay`, `util`, `network`), so changes to them affect clients too.
 
 | Topic | File |
 | --- | --- |
 | IPv6, hole punching, router port mapping, local endpoints | `docs/direct-connections.md` |
+| TCP to exit nodes when the network blocks UDP | `docs/tcp-relay.md` |
 
 New websocket messages have to be ignorable by older servers and clients.

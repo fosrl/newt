@@ -5,6 +5,7 @@ package bind
 import (
 	"bytes"
 	"fmt"
+	"maps"
 	"net"
 	"net/netip"
 	"runtime"
@@ -159,6 +160,12 @@ type SharedBind struct {
 	// Callback for gerbil's replies to a ReflectRequest
 	reflectCallback atomic.Pointer[ReflectCallback]
 
+	// relays holds the destinations reached over something other than the UDP
+	// socket (see SetRelay). Replaced as a whole, so Send can read it without
+	// a lock; nil when there are none.
+	relays   atomic.Pointer[map[netip.AddrPort]PacketSender]
+	relaysMu sync.Mutex // held while replacing relays
+
 	// Rebinding state - used to keep receive goroutines alive during socket transition
 	rebinding     bool       // true when socket is being replaced
 	rebindingCond *sync.Cond // signaled when rebind completes
@@ -262,6 +269,68 @@ func (b *SharedBind) InjectPacket(data []byte, fromAddr netip.AddrPort) error {
 	default:
 		// Channel full, drop the packet
 		return fmt.Errorf("netstack packet buffer full")
+	}
+}
+
+// PacketSender takes packets for a destination. It must not keep the packet or
+// block.
+type PacketSender interface {
+	SendPacket(packet []byte)
+}
+
+// SetRelay sends everything for addr, WireGuard and hole punches alike, through
+// sender instead of the UDP socket. Used when the network blocks UDP to an exit
+// node. Packets that come back are passed to InjectRelayPacket.
+func (b *SharedBind) SetRelay(addr netip.AddrPort, sender PacketSender) {
+	b.updateRelays(func(relays map[netip.AddrPort]PacketSender) {
+		relays[netip.AddrPortFrom(addr.Addr().Unmap(), addr.Port())] = sender
+	})
+}
+
+// ClearRelay goes back to the UDP socket for every address sent through sender.
+func (b *SharedBind) ClearRelay(sender PacketSender) {
+	b.updateRelays(func(relays map[netip.AddrPort]PacketSender) {
+		maps.DeleteFunc(relays, func(_ netip.AddrPort, s PacketSender) bool { return s == sender })
+	})
+}
+
+func (b *SharedBind) updateRelays(update func(map[netip.AddrPort]PacketSender)) {
+	b.relaysMu.Lock()
+	defer b.relaysMu.Unlock()
+	relays := make(map[netip.AddrPort]PacketSender)
+	if current := b.relays.Load(); current != nil {
+		maps.Copy(relays, *current)
+	}
+	update(relays)
+	if len(relays) == 0 {
+		b.relays.Store(nil)
+		return
+	}
+	b.relays.Store(&relays)
+}
+
+// relayFor returns what to send packets for addr through, or nil for the socket.
+func (b *SharedBind) relayFor(addr netip.AddrPort) PacketSender {
+	relays := b.relays.Load()
+	if relays == nil {
+		return nil
+	}
+	return (*relays)[netip.AddrPortFrom(addr.Addr().Unmap(), addr.Port())]
+}
+
+// InjectRelayPacket hands WireGuard a packet from a relay (see SetRelay) as if it
+// had arrived on the UDP socket from fromAddr.
+func (b *SharedBind) InjectRelayPacket(data []byte, fromAddr netip.AddrPort) {
+	if b.closed.Load() {
+		return
+	}
+	fromAddr = netip.AddrPortFrom(fromAddr.Addr().Unmap(), fromAddr.Port())
+	select {
+	case b.netstackPackets <- injectedPacket{
+		data:     bytes.Clone(data),
+		endpoint: &wgConn.StdNetEndpoint{AddrPort: fromAddr},
+	}:
+	default:
 	}
 }
 
@@ -494,6 +563,10 @@ func (b *SharedBind) WriteToUDP(data []byte, addr *net.UDPAddr) (int, error) {
 		return conn.WriteToUDP(data, addr)
 	}
 	if ap := addr.AddrPort(); ap.IsValid() {
+		if relay := b.relayFor(ap); relay != nil {
+			relay.SendPacket(data)
+			return len(data), nil
+		}
 		if dst := physicalDest(conn, ap); dst != ap {
 			return conn.WriteToUDP(data, net.UDPAddrFromAddrPort(dst))
 		}
@@ -929,6 +1002,13 @@ func (b *SharedBind) Send(bufs [][]byte, ep wgConn.Endpoint) error {
 			return nil
 		}
 		// Fall through to socket if netstack conn not available
+	}
+
+	if relay := b.relayFor(destAddrPort); relay != nil {
+		for _, buf := range bufs {
+			relay.SendPacket(buf)
+		}
+		return nil
 	}
 
 	// Send through the physical UDP socket (for hole-punched clients)

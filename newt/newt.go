@@ -5,10 +5,12 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"net/netip"
 	"sync/atomic"
 	"time"
 
 	"github.com/fosrl/newt/authdaemon"
+	"github.com/fosrl/newt/bind"
 	"github.com/fosrl/newt/browsergateway"
 	wgclients "github.com/fosrl/newt/clients"
 	"github.com/fosrl/newt/docker"
@@ -43,6 +45,11 @@ type Newt struct {
 	tun  wtun.Device
 	tnet *netstack2.Net
 	dev  *device.Device
+	// mainBind is dev's bind, which switches to TCP when UDP is blocked
+	mainBind *bind.FallbackBind
+	// udpBlockedServer is the exit node the last tunnel used TCP for, so that
+	// the next one doesn't have to find out again. Invalid if it used UDP.
+	udpBlockedServer netip.Addr
 
 	// Proxy / networking
 	pm                  *proxy.ProxyManager

@@ -101,6 +101,8 @@ func (n *Newt) closeWgTunnel() {
 	}
 
 	if n.dev != nil {
+		n.udpBlockedServer = n.mainBind.BlockedServer()
+		n.mainBind.Stop()
 		n.dev.Close()
 		n.dev = nil
 	}

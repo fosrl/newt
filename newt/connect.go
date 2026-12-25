@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"time"
 
+	"github.com/fosrl/newt/bind"
 	"github.com/fosrl/newt/browsergateway"
 	newtDevice "github.com/fosrl/newt/device"
 	"github.com/fosrl/newt/internal/telemetry"
@@ -17,6 +18,7 @@ import (
 	"github.com/fosrl/newt/netstack2"
 	"github.com/fosrl/newt/network"
 	"github.com/fosrl/newt/proxy"
+	"github.com/fosrl/newt/tcprelay"
 	"github.com/fosrl/newt/util"
 	"github.com/fosrl/newt/websocket"
 	"golang.zx2c4.com/wireguard/conn"
@@ -136,7 +138,8 @@ func (n *Newt) handleConnect(ctx context.Context, msg websocket.WSMessage) {
 
 	n.setDownstreamTNetstack(n.tnet)
 
-	n.dev = device.NewDevice(n.tun, conn.NewDefaultBind(), device.NewLogger(
+	n.mainBind = bind.NewFallbackBind(conn.NewDefaultBind())
+	n.dev = device.NewDevice(n.tun, n.mainBind, device.NewLogger(
 		util.MapToWireGuardLogLevel(n.loggerLevel),
 		"gerbil-wireguard: ",
 	))
@@ -174,6 +177,8 @@ persistent_keepalive_interval=5`, privateKeyHex, serverKeyHex, n.wgData.ServerIP
 		logger.Error("Failed to configure WireGuard device: %v", err)
 		regResult = "failure"
 	}
+
+	n.startTCPFallback(resolvedEndpoint, serverKeyHex)
 
 	if err = n.dev.Up(); err != nil {
 		logger.Error("Failed to bring up WireGuard device: %v", err)
@@ -306,6 +311,30 @@ persistent_keepalive_interval=5`, privateKeyHex, serverKeyHex, n.wgData.ServerIP
 			n.browserGateway.SetTargets(toBrowserGatewayTargets(n.wgData.BrowserGatewayTargets))
 		}
 	}
+}
+
+// startTCPFallback lets the main tunnel use TCP when the network blocks UDP. Call
+// it once the device has its peer, before bringing it up.
+func (n *Newt) startTCPFallback(endpoint, serverKeyHex string) {
+	if n.config.DisableTCPRelay {
+		return
+	}
+	server, err := netip.ParseAddrPort(endpoint)
+	if err != nil {
+		logger.Warn("Not falling back to TCP for the main tunnel: %v", err)
+		return
+	}
+	var serverKey device.NoisePublicKey
+	if err := serverKey.FromHex(serverKeyHex); err != nil {
+		logger.Warn("Not falling back to TCP for the main tunnel: %v", err)
+		return
+	}
+	dev := n.dev
+	n.mainBind.Start(server.Addr(), func() {
+		if peer := dev.LookupPeer(serverKey); peer != nil {
+			_ = peer.SendHandshakeInitiation(false)
+		}
+	}, tcprelay.Dialer{}, n.udpBlockedServer == server.Addr())
 }
 
 // startBrowserGateway creates the browser gateway and its listener if one

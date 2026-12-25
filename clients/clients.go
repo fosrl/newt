@@ -23,6 +23,7 @@ import (
 	"github.com/fosrl/newt/nativessh"
 	"github.com/fosrl/newt/netstack2"
 	"github.com/fosrl/newt/network"
+	"github.com/fosrl/newt/tcprelay"
 	"github.com/fosrl/newt/util"
 	"github.com/fosrl/newt/websocket"
 	"github.com/fosrl/newt/wgtester"
@@ -239,6 +240,11 @@ func NewWireGuardService(interfaceName string, port uint16, mtu int, host string
 	wsClient.RegisterHandler("newt/wg/client-identities/add", service.handleAddClientIdentities)
 
 	return service, nil
+}
+
+// SetTCPRelay sets whether hole punches go over TCP when the network blocks UDP.
+func (s *WireGuardService) SetTCPRelay(enabled bool) {
+	s.holePunchManager.SetTCPRelay(enabled, tcprelay.Dialer{})
 }
 
 // SetCredentialStore sets the in-memory SSH credential store used by the
