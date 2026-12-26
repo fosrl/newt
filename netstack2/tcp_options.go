@@ -23,6 +23,10 @@ import (
 // Without RACK, a lost retransmission waits for the retransmission timer and
 // reordering looks like loss, so enableRACK keeps gVisor's default for paths
 // where those matter more.
+//
+// The congestion control stays on gVisor's default, reno. Its cubic is faster on
+// links with a high round trip time, but it can compute a congestion window of
+// zero or less after losses, and that connection then never sends again.
 func configureTCP(s *stack.Stack, enableRACK bool) error {
 	sack := tcpip.TCPSACKEnabled(true)
 	if err := s.SetTransportProtocolOption(tcp.ProtocolNumber, &sack); err != nil {

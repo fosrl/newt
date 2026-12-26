@@ -40,10 +40,9 @@ func getUDPBuffer() *[]byte {
 	return udpBufferPool.Get().(*[]byte)
 }
 
-// putUDPBuffer clears and returns a buffer to the pool.
+// putUDPBuffer returns a buffer to the pool. Its content stays, so users must
+// only look at the bytes they have read into it.
 func putUDPBuffer(buf *[]byte) {
-	// Clear the buffer to prevent data leakage
-	clear(*buf)
 	udpBufferPool.Put(buf)
 }
 
@@ -358,7 +357,6 @@ func (pm *ProxyManager) RemoveTarget(proto, listenIP string, port int) error {
 			for i, listener := range pm.listeners {
 				if addr, ok := listener.Addr().(*net.TCPAddr); ok && addr.Port == port {
 					listener.Close()
-					time.Sleep(50 * time.Millisecond)
 					// Remove from slice
 					pm.listeners = append(pm.listeners[:i], pm.listeners[i+1:]...)
 					break
@@ -374,7 +372,6 @@ func (pm *ProxyManager) RemoveTarget(proto, listenIP string, port int) error {
 			for i, conn := range pm.udpConns {
 				if addr, ok := conn.LocalAddr().(*net.UDPAddr); ok && addr.Port == port {
 					conn.Close()
-					time.Sleep(50 * time.Millisecond)
 					// Remove from slice
 					pm.udpConns = append(pm.udpConns[:i], pm.udpConns[i+1:]...)
 					break
@@ -624,6 +621,28 @@ func (pm *ProxyManager) getEntry(id string) *tunnelEntry {
 	return e
 }
 
+// countUDPBytes adds a UDP packet to the counters of the current tunnel.
+func (pm *ProxyManager) countUDPBytes(n int, out bool) {
+	if n <= 0 {
+		return
+	}
+	pm.mutex.RLock()
+	e, async := pm.tunnels[pm.currentTunnelID], pm.asyncBytes
+	pm.mutex.RUnlock()
+	if e == nil {
+		return
+	}
+	counter, attrs := &e.bytesInUDP, e.attrInUDP
+	if out {
+		counter, attrs = &e.bytesOutUDP, e.attrOutUDP
+	}
+	if async {
+		counter.Add(uint64(n))
+	} else {
+		telemetry.AddTunnelBytesSet(context.Background(), int64(n), attrs)
+	}
+}
+
 func (pm *ProxyManager) handleTCPProxy(listener *managedListener, targetAddr string) {
 	for {
 		conn, err := listener.Accept()
@@ -665,6 +684,14 @@ func (pm *ProxyManager) handleTCPProxy(listener *managedListener, targetAddr str
 
 		go func(tunnelID string, accepted net.Conn) {
 			connStart := time.Now()
+			if tunnelID != "" {
+				defer func() {
+					state.Global().DecSessions(tunnelID)
+					if e := pm.getEntry(tunnelID); e != nil {
+						e.activeTCP.Add(-1)
+					}
+				}()
+			}
 			target, err := net.Dial("tcp", targetAddr)
 			if err != nil {
 				logger.Error("Error connecting to target: %v", err)
@@ -697,12 +724,6 @@ func (pm *ProxyManager) handleTCPProxy(listener *managedListener, targetAddr str
 			}(entry)
 
 			wg.Wait()
-			if tunnelID != "" {
-				state.Global().DecSessions(tunnelID)
-				if e := pm.getEntry(tunnelID); e != nil {
-					e.activeTCP.Add(-1)
-				}
-			}
 			telemetry.ObserveProxyConnectionDuration(context.Background(), tunnelID, "tcp", "success", time.Since(connStart).Seconds())
 			telemetry.IncProxyConnectionEvent(context.Background(), tunnelID, "tcp", telemetry.ProxyConnectionClosed)
 		}(tunnelID, conn)
@@ -762,18 +783,6 @@ func (pm *ProxyManager) handleUDPProxy(conn *managedPacketConn, targetAddr strin
 		if pm.blocked.Load() {
 			logger.Debug("UDP proxy: packet dropped (blocking enabled)")
 			continue
-		}
-		// bytes from client -> target (direction=in)
-		if pm.currentTunnelID != "" && n > 0 {
-			if pm.asyncBytes {
-				if e := pm.getEntry(pm.currentTunnelID); e != nil {
-					e.bytesInUDP.Add(uint64(n))
-				}
-			} else {
-				if e := pm.getEntry(pm.currentTunnelID); e != nil {
-					telemetry.AddTunnelBytesSet(context.Background(), int64(n), e.attrInUDP)
-				}
-			}
 		}
 		clientsMutex.RLock()
 		targetConn, exists := clientConns[clientKey]
@@ -847,17 +856,7 @@ func (pm *ProxyManager) handleUDPProxy(conn *managedPacketConn, targetAddr strin
 					}
 
 					// bytes from target -> client (direction=out)
-					if pm.currentTunnelID != "" && n > 0 {
-						if pm.asyncBytes {
-							if e := pm.getEntry(pm.currentTunnelID); e != nil {
-								e.bytesOutUDP.Add(uint64(n))
-							}
-						} else {
-							if e := pm.getEntry(pm.currentTunnelID); e != nil {
-								telemetry.AddTunnelBytesSet(context.Background(), int64(n), e.attrOutUDP)
-							}
-						}
-					}
+					pm.countUDPBytes(n, true)
 
 					_, err = conn.WriteTo(buffer[:n], remoteAddr)
 					if err != nil {
@@ -878,18 +877,11 @@ func (pm *ProxyManager) handleUDPProxy(conn *managedPacketConn, targetAddr strin
 			clientsMutex.Lock()
 			delete(clientConns, clientKey)
 			clientsMutex.Unlock()
-		} else if pm.currentTunnelID != "" && written > 0 {
+		} else {
 			// Extend idle timeout whenever client traffic is observed.
 			_ = targetConn.SetReadDeadline(time.Now().Add(pm.udpIdleTimeout))
-			if pm.asyncBytes {
-				if e := pm.getEntry(pm.currentTunnelID); e != nil {
-					e.bytesInUDP.Add(uint64(written))
-				}
-			} else {
-				if e := pm.getEntry(pm.currentTunnelID); e != nil {
-					telemetry.AddTunnelBytesSet(context.Background(), int64(written), e.attrInUDP)
-				}
-			}
+			// bytes from client -> target (direction=in)
+			pm.countUDPBytes(written, false)
 		}
 	}
 }

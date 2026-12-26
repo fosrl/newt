@@ -25,7 +25,6 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
-	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
@@ -36,15 +35,11 @@ import (
 )
 
 type netTun struct {
-	ep             *channel.Endpoint
-	stack          *stack.Stack
-	events         chan tun.Event
-	notifyHandle   *channel.NotificationHandle
-	incomingPacket chan *buffer.View
-	// closed is closed by Close. incomingPacket itself is never closed:
-	// WriteNotify sends on it from gVisor goroutines that can still be
-	// running during and after Close, and a send on a closed channel panics.
-	closed       chan struct{}
+	ep     *outboundEndpoint
+	stack  *stack.Stack
+	events chan tun.Event
+	// outbound is shared by the main stack and the proxy's
+	outbound     *outboundQueue
 	closeOnce    sync.Once
 	mtu          int
 	dnsServers   []netip.Addr
@@ -83,14 +78,14 @@ func CreateNetTUNWithOptions(localAddresses, dnsServers []netip.Addr, mtu int, o
 		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol, icmp.NewProtocol6, icmp.NewProtocol4},
 		HandleLocal:        true,
 	}
+	outbound := newOutboundQueue()
 	dev := &netTun{
-		ep:             channel.New(1024, uint32(mtu), ""),
-		stack:          stack.New(stackOpts),
-		events:         make(chan tun.Event, 10),
-		incomingPacket: make(chan *buffer.View),
-		closed:         make(chan struct{}),
-		dnsServers:     dnsServers,
-		mtu:            mtu,
+		ep:         newOutboundEndpoint(outbound, uint32(mtu), false),
+		stack:      stack.New(stackOpts),
+		events:     make(chan tun.Event, 10),
+		outbound:   outbound,
+		dnsServers: dnsServers,
+		mtu:        mtu,
 	}
 
 	// Initialize proxy handler if TCP, UDP, or ICMP proxying is enabled
@@ -102,6 +97,7 @@ func CreateNetTUNWithOptions(localAddresses, dnsServers []netip.Addr, mtu int, o
 			EnableICMP: options.EnableICMPProxy,
 			MTU:        mtu,
 			EnableRACK: options.EnableTCPRACK,
+			outbound:   outbound,
 		})
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to create proxy handler: %v", err)
@@ -112,7 +108,6 @@ func CreateNetTUNWithOptions(localAddresses, dnsServers []netip.Addr, mtu int, o
 		return nil, nil, err
 	}
 	// Create NIC 1 (main interface, no promiscuous mode)
-	dev.notifyHandle = dev.ep.AddNotify(dev)
 	tcpipErr := dev.stack.CreateNIC(1, dev.ep)
 	if tcpipErr != nil {
 		return nil, nil, fmt.Errorf("CreateNIC: %v", tcpipErr)
@@ -120,7 +115,7 @@ func CreateNetTUNWithOptions(localAddresses, dnsServers []netip.Addr, mtu int, o
 
 	// Initialize proxy handler after main stack is set up
 	if dev.proxyHandler != nil {
-		if err := dev.proxyHandler.Initialize(dev); err != nil {
+		if err := dev.proxyHandler.Initialize(); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -180,20 +175,46 @@ func (tun *netTun) Events() <-chan tun.Event {
 	return tun.events
 }
 
-func (tun *netTun) Read(buf [][]byte, sizes []int, offset int) (int, error) {
-	var view *buffer.View
-	select {
-	case view = <-tun.incomingPacket:
-	case <-tun.closed:
-		return 0, os.ErrClosed
+// Read returns the packets that are waiting, up to len(bufs), and blocks while
+// there are none.
+func (tun *netTun) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
+	n := 0
+	for n < len(bufs) {
+		p, ok := tun.outbound.next(n == 0)
+		if !ok && n == 0 {
+			return 0, os.ErrClosed
+		}
+		if !ok {
+			break
+		}
+		n = tun.readPacket(p, bufs, sizes, offset, n)
 	}
+	return n, nil
+}
 
-	n, err := view.Read(buf[0][offset:])
-	if err != nil {
-		return 0, err
+// readPacket puts p into bufs[n] and returns the index for the next packet.
+func (tun *netTun) readPacket(p outboundPacket, bufs [][]byte, sizes []int, offset, n int) int {
+	buf := bufs[n][offset:]
+	size := 0
+	if p.pkt == nil {
+		size = copy(buf, p.raw)
+	} else {
+		defer p.pkt.DecRef()
+		if p.pkt.Size() > len(buf) {
+			return n
+		}
+		for _, part := range p.pkt.AsSlices() {
+			size += copy(buf[size:], part)
+		}
 	}
-	sizes[0] = n
-	return 1, nil
+	if size == 0 {
+		return n
+	}
+	if p.proxied {
+		tun.proxyHandler.translateOutgoing(buf[:size])
+	}
+	sizes[n] = size
+	return n + 1
 }
 
 func (tun *netTun) Write(buf [][]byte, offset int) (int, error) {
@@ -228,51 +249,19 @@ func (tun *netTun) Write(buf [][]byte, offset int) (int, error) {
 	return len(buf), nil
 }
 
-func (tun *netTun) WriteNotify() {
-	// Handle notifications from main endpoint (NIC 1)
-	pkt := tun.ep.Read()
-	if pkt != nil {
-		view := pkt.ToView()
-		pkt.DecRef()
-		tun.sendIncoming(view)
-		return
-	}
-
-	// Handle notifications from proxy handler if it exists
-	// These are response packets from the proxied connections that need to go back to WireGuard
-	if tun.proxyHandler != nil {
-		view := tun.proxyHandler.ReadOutgoingPacket()
-		if view != nil {
-			tun.sendIncoming(view)
-			return
-		}
-	}
-}
-
-// sendIncoming hands a packet to Read, or drops it once the device is closed
-// so gVisor goroutines never block forever on a reader that has gone away.
-func (tun *netTun) sendIncoming(view *buffer.View) {
-	select {
-	case tun.incomingPacket <- view:
-	case <-tun.closed:
-		view.Release()
-	}
-}
-
 func (tun *netTun) Close() error {
 	tun.closeOnce.Do(tun.close)
 	return nil
 }
 
 func (tun *netTun) close() {
-	// Signal first so WriteNotify calls made while tearing down the stack
-	// below return instead of blocking on Read.
-	close(tun.closed)
+	// Signal first so packets sent while tearing down the stack below don't
+	// wait for a Read.
+	tun.outbound.close()
 
 	tun.stack.RemoveNIC(1)
 
 	tun.stack.Close()
-	tun.ep.RemoveNotify(tun.notifyHandle)
 	tun.ep.Close()
 
 	// Clean up proxy handler if it exists
@@ -290,7 +279,7 @@ func (tun *netTun) MTU() (int, error) {
 }
 
 func (tun *netTun) BatchSize() int {
-	return 1
+	return tunBatchSize
 }
 
 func convertToFullAddr(endpoint netip.AddrPort) (tcpip.FullAddress, tcpip.NetworkProtocolNumber) {

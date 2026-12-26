@@ -13,7 +13,7 @@ func TestHandleIncomingPacket_LocalTunnelAddressBypassesCatchAll(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewProxyHandler: %v", err)
 	}
-	if err := ph.Initialize(noopNotification{}); err != nil {
+	if err := ph.Initialize(); err != nil {
 		t.Fatalf("Initialize: %v", err)
 	}
 	defer ph.Close()

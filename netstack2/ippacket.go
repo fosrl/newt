@@ -157,34 +157,29 @@ func parseIPPacket(packet []byte) (ipPacket, bool) {
 	return ipPacket{}, false
 }
 
-// rewritePacketAddress returns a copy of packet with its source (when source
-// is true) or destination address replaced by addr, which must be of the
+// rewritePacketAddress replaces the source (when source is true) or destination
+// address of pkt, which ip was parsed from, by addr. addr must be of the
 // packet's own address family. The IPv4 header checksum and the TCP or UDP
 // checksum, whose pseudo header covers the addresses, are updated
 // incrementally (RFC 1624), so fragments and packets with options keep
-// correct checksums. Returns nil if the packet can't be parsed or addr is of
+// correct checksums. Returns false and leaves the packet alone if addr is of
 // the other family.
-func rewritePacketAddress(packet []byte, addr netip.Addr, source bool) []byte {
-	ip, ok := parseIPPacket(packet)
-	if !ok {
-		return nil
-	}
+func rewritePacketAddress(pkt []byte, ip ipPacket, addr netip.Addr, source bool) bool {
 	addr = addr.Unmap()
 	if (ip.version == 4) != addr.Is4() {
-		return nil
+		return false
 	}
 
-	pkt := make([]byte, len(packet))
-	copy(pkt, packet)
-
-	var old []byte
-	newBytes := addr.AsSlice()
+	var oldBuf, newBuf [16]byte
+	var old, newBytes []byte
 	if ip.version == 4 {
 		off := 16 // destination address
 		if source {
 			off = 12
 		}
-		old = append([]byte(nil), pkt[off:off+4]...)
+		a4 := addr.As4()
+		newBytes = newBuf[:copy(newBuf[:], a4[:])]
+		old = oldBuf[:copy(oldBuf[:], pkt[off:off+4])]
 		copy(pkt[off:off+4], newBytes)
 		h := header.IPv4(pkt)
 		h.SetChecksum(^checksumUpdate(^h.Checksum(), old, newBytes))
@@ -193,7 +188,9 @@ func rewritePacketAddress(packet []byte, addr netip.Addr, source bool) []byte {
 		if source {
 			off = 8
 		}
-		old = append([]byte(nil), pkt[off:off+16]...)
+		newBuf = addr.As16()
+		newBytes = newBuf[:]
+		old = oldBuf[:copy(oldBuf[:], pkt[off:off+16])]
 		copy(pkt[off:off+16], newBytes)
 	}
 
@@ -227,7 +224,7 @@ func rewritePacketAddress(packet []byte, addr netip.Addr, source bool) []byte {
 		}
 	}
 
-	return pkt
+	return true
 }
 
 // checksumUpdate applies the change of old to new (equal-length, even-length
