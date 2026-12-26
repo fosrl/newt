@@ -67,9 +67,11 @@ func TestFallbackBindTunnel(t *testing.T) {
 	if err := site.IpcSet(fmt.Sprintf("private_key=%s\nlisten_port=0\npublic_key=%s\nallowed_ip=10.9.0.2/32\nendpoint=127.0.0.1:%d\n", hex.EncodeToString(siteKey[:]), hex.EncodeToString(nodePub[:]), front)); err != nil {
 		t.Fatal(err)
 	}
-	b.Start(netip.MustParseAddr("127.0.0.1"), func() {
+	if err := b.Start(netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), uint16(front)), func() {
 		_ = site.LookupPeer(device.NoisePublicKey(nodePub)).SendHandshakeInitiation(false)
-	}, dialer, false)
+	}, dialer, false); err != nil {
+		t.Fatal(err)
+	}
 	if err := site.Up(); err != nil {
 		t.Fatal(err)
 	}

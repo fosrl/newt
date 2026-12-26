@@ -137,7 +137,7 @@ func (n *Newt) handleSync(msg websocket.WSMessage) {
 	}
 
 	// Sync remote exit node subnets
-	if n.dev != nil {
+	if n.connected {
 		n.updateRemoteExitNodeSubnets(syncData.RemoteExitNodeSubnets)
 	}
 

@@ -3,9 +3,12 @@ package newt
 import (
 	"fmt"
 
+	"github.com/fosrl/newt/bind"
 	"github.com/fosrl/newt/logger"
 	"github.com/fosrl/newt/network"
 	"github.com/fosrl/newt/util"
+	"github.com/fosrl/newt/wgdevice"
+	"golang.zx2c4.com/wireguard/device"
 )
 
 // updateRemoteExitNodeSubnets replaces the set of active remote exit node
@@ -30,20 +33,8 @@ func (n *Newt) updateRemoteExitNodeSubnets(subnets []string) {
 		}
 	}
 
-	if n.dev != nil && n.wgData.PublicKey != "" {
-		serverKeyHex, err := util.FixKey(n.wgData.PublicKey)
-		if err != nil {
-			logger.Error("Cannot update WireGuard AllowedIPs: invalid server public key: %v", err)
-		} else {
-			lines := fmt.Sprintf("public_key=%s\nreplace_allowed_ips=true\nallowed_ip=%s/32",
-				serverKeyHex, n.wgData.ServerIP)
-			for _, s := range subnets {
-				lines += "\nallowed_ip=" + s
-			}
-			if err := n.dev.IpcSet(lines); err != nil {
-				logger.Warn("Failed to update WireGuard AllowedIPs: %v", err)
-			}
-		}
+	if err := n.dev.SetExitNodeAllowedIPs(n.exitNodeAllowedIPs(subnets)); err != nil {
+		logger.Warn("Failed to update WireGuard AllowedIPs: %v", err)
 	}
 
 	if n.config.UseNativeMainInterface && len(subnets) > 0 {
@@ -66,6 +57,50 @@ func (n *Newt) updateRemoteExitNodeSubnets(subnets []string) {
 
 	n.activeRemoteSubnets = append([]string{}, subnets...)
 	logger.Info("Updated remote exit node subnets: %d total", len(subnets))
+}
+
+// exitNodeAllowedIPs returns what is reached through the exit node: its own address
+// and the given subnets behind it.
+func (n *Newt) exitNodeAllowedIPs(subnets []string) []string {
+	return append([]string{n.wgData.ServerIP + "/32"}, subnets...)
+}
+
+// openDevice starts the WireGuard device, without any peers yet.
+func (n *Newt) openDevice() error {
+	port := n.config.Port
+	if port == 0 {
+		random, err := util.FindAvailableUDPPort(49152, 65535)
+		if err != nil {
+			return fmt.Errorf("find an available port: %w", err)
+		}
+		port = random
+	}
+	conn, err := wgdevice.ListenUDP(port)
+	if err != nil {
+		return fmt.Errorf("create UDP socket: %w", err)
+	}
+	socket, err := bind.New(conn)
+	if err != nil {
+		conn.Close()
+		return err
+	}
+	n.dev, err = wgdevice.New(n.privateKey, socket, n.config.MTU, device.NewLogger(
+		util.MapToWireGuardLogLevel(n.loggerLevel),
+		"wireguard: ",
+	))
+	if err != nil {
+		return err
+	}
+	n.socket = socket
+	logger.Debug("WireGuard listens on UDP port %d", port)
+	return nil
+}
+
+// closeDevice closes the WireGuard device and its socket. Close the clients first.
+func (n *Newt) closeDevice() {
+	if n.dev != nil {
+		n.dev.Close()
+	}
 }
 
 func (n *Newt) closeWgTunnel() {
@@ -100,17 +135,14 @@ func (n *Newt) closeWgTunnel() {
 		n.activeRemoteSubnets = nil
 	}
 
+	n.clientsStopDirectRelay()
+	if n.mainUAPI != nil {
+		_ = n.mainUAPI.Close()
+		n.mainUAPI = nil
+	}
 	if n.dev != nil {
-		n.udpBlockedServer = n.mainBind.BlockedServer()
-		n.mainBind.Stop()
-		n.dev.Close()
-		n.dev = nil
+		n.udpBlockedServer = n.dev.RemoveExitNode()
+		n.dev.SetMainInterface(nil)
 	}
-
-	if n.tnet != nil {
-		n.tnet = nil
-	}
-	if n.tun != nil {
-		n.tun = nil
-	}
+	n.tnet = nil
 }

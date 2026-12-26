@@ -2,7 +2,6 @@ package newt
 
 import (
 	"context"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -10,9 +9,7 @@ import (
 	"runtime"
 	"time"
 
-	"github.com/fosrl/newt/bind"
 	"github.com/fosrl/newt/browsergateway"
-	newtDevice "github.com/fosrl/newt/device"
 	"github.com/fosrl/newt/internal/telemetry"
 	"github.com/fosrl/newt/logger"
 	"github.com/fosrl/newt/netstack2"
@@ -21,9 +18,9 @@ import (
 	"github.com/fosrl/newt/tcprelay"
 	"github.com/fosrl/newt/util"
 	"github.com/fosrl/newt/websocket"
-	"golang.zx2c4.com/wireguard/conn"
-	"golang.zx2c4.com/wireguard/device"
+	"github.com/fosrl/newt/wgdevice"
 	wtun "golang.zx2c4.com/wireguard/tun"
+	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 )
 
 func (n *Newt) applyWgData(jsonData []byte) error {
@@ -79,13 +76,11 @@ func (n *Newt) handleConnect(ctx context.Context, msg websocket.WSMessage) {
 
 	// Check the server's key before tearing anything down, so a malformed
 	// message leaves the current tunnel in place.
-	serverKeyHex, err := util.FixKey(wgData.PublicKey)
-	if err != nil {
+	if _, err := wgtypes.ParseKey(wgData.PublicKey); err != nil {
 		logger.Error("Rejecting registration: invalid server public key: %v", err)
 		regResult = "failure"
 		return
 	}
-	privateKeyHex := hex.EncodeToString(n.privateKey[:])
 
 	if n.stopFunc != nil {
 		n.stopFunc()
@@ -101,6 +96,10 @@ func (n *Newt) handleConnect(ctx context.Context, msg websocket.WSMessage) {
 
 	logger.Debug(fmtReceivedMsg, msg)
 
+	// Left over if connecting failed halfway
+	n.dev.SetMainInterface(nil)
+
+	var mainTun wtun.Device
 	if n.config.UseNativeMainInterface {
 		mainIfName := n.config.NativeMainInterfaceName
 		if runtime.GOOS == "darwin" {
@@ -111,13 +110,13 @@ func (n *Newt) handleConnect(ctx context.Context, msg websocket.WSMessage) {
 				return
 			}
 		}
-		n.tun, err = wtun.CreateTUN(mainIfName, n.config.MTU)
+		mainTun, err = wtun.CreateTUN(mainIfName, n.config.MTU)
 		if err != nil {
 			logger.Error("Failed to create native main TUN device: %v", err)
 			regResult = "failure"
 			return
 		}
-		if realName, nameErr := n.tun.Name(); nameErr == nil {
+		if realName, nameErr := mainTun.Name(); nameErr == nil {
 			mainIfName = realName
 		}
 		n.tnet = nil
@@ -125,7 +124,7 @@ func (n *Newt) handleConnect(ctx context.Context, msg websocket.WSMessage) {
 	} else {
 		// newt's own netstack, without proxying, so that the main tunnel
 		// gets the same TCP settings as the client tunnels.
-		n.tun, n.tnet, err = netstack2.CreateNetTUNWithOptions(
+		mainTun, n.tnet, err = netstack2.CreateNetTUNWithOptions(
 			[]netip.Addr{netip.MustParseAddr(n.wgData.TunnelIP)},
 			[]netip.Addr{netip.MustParseAddr(n.config.DNS)},
 			n.config.MTU,
@@ -133,16 +132,13 @@ func (n *Newt) handleConnect(ctx context.Context, msg websocket.WSMessage) {
 		if err != nil {
 			logger.Error("Failed to create TUN device: %v", err)
 			regResult = "failure"
+			return
 		}
 	}
 
 	n.setDownstreamTNetstack(n.tnet)
 
-	n.mainBind = bind.NewFallbackBind(conn.NewDefaultBind())
-	n.dev = device.NewDevice(n.tun, n.mainBind, device.NewLogger(
-		util.MapToWireGuardLogLevel(n.loggerLevel),
-		"gerbil-wireguard: ",
-	))
+	n.dev.SetMainInterface(mainTun)
 
 	host, _, err := net.SplitHostPort(n.wgData.Endpoint)
 	if err != nil {
@@ -167,21 +163,19 @@ func (n *Newt) handleConnect(ctx context.Context, msg websocket.WSMessage) {
 
 	n.clientsHandleNewtConnection(n.wgData.PublicKey, resolvedEndpoint, host, relayPort)
 
-	wgConfig := fmt.Sprintf(`private_key=%s
-public_key=%s
-allowed_ip=%s/32
-endpoint=%s
-persistent_keepalive_interval=5`, privateKeyHex, serverKeyHex, n.wgData.ServerIP, resolvedEndpoint)
-
-	if err = n.dev.IpcSet(wgConfig); err != nil {
-		logger.Error("Failed to configure WireGuard device: %v", err)
-		regResult = "failure"
+	exitNode := wgdevice.ExitNode{
+		PublicKey:  n.wgData.PublicKey,
+		Endpoint:   resolvedEndpoint,
+		AllowedIPs: n.exitNodeAllowedIPs(n.wgData.RemoteExitNodeSubnets),
 	}
-
-	n.startTCPFallback(resolvedEndpoint, serverKeyHex)
-
-	if err = n.dev.Up(); err != nil {
-		logger.Error("Failed to bring up WireGuard device: %v", err)
+	if !n.config.DisableTCPRelay {
+		exitNode.TCP = &tcprelay.Dialer{}
+		if server, err := netip.ParseAddrPort(resolvedEndpoint); err == nil {
+			exitNode.UDPBlocked = n.udpBlockedServer == server.Addr().Unmap()
+		}
+	}
+	if err = n.dev.SetExitNode(exitNode); err != nil {
+		logger.Error("Failed to configure WireGuard device: %v", err)
 		regResult = "failure"
 	}
 
@@ -192,32 +186,15 @@ persistent_keepalive_interval=5`, privateKeyHex, serverKeyHex, n.wgData.ServerIP
 		if routeErr := network.AddRoutes([]string{n.wgData.ServerIP + "/32"}, n.config.NativeMainInterfaceName); routeErr != nil {
 			logger.Warn("Failed to add route for main tunnel server IP: %v", routeErr)
 		}
-		if fileUAPI, uapiErr := newtDevice.UapiOpen(n.config.NativeMainInterfaceName); uapiErr != nil {
-			logger.Warn("Main tunnel UAPI open error: %v", uapiErr)
-		} else if uapiListener, uapiListenErr := newtDevice.UapiListen(n.config.NativeMainInterfaceName, fileUAPI); uapiListenErr != nil {
-			logger.Warn("Main tunnel UAPI listen error: %v", uapiListenErr)
+		if n.mainUAPI, err = n.dev.ServeUAPI(n.config.NativeMainInterfaceName); err != nil {
+			logger.Warn("Main tunnel UAPI listen error: %v", err)
 		} else {
-			go func() {
-				for {
-					c, aErr := uapiListener.Accept()
-					if aErr != nil {
-						return
-					}
-					go n.dev.IpcHandle(c)
-				}
-			}()
 			logger.Debug("Main tunnel UAPI listener started on %s", n.config.NativeMainInterfaceName)
 		}
 	}
 
 	n.activeRemoteSubnets = nil
 	if len(n.wgData.RemoteExitNodeSubnets) > 0 {
-		for _, subnet := range n.wgData.RemoteExitNodeSubnets {
-			subnetCfg := fmt.Sprintf("public_key=%s\nallowed_ip=%s", serverKeyHex, subnet)
-			if err := n.dev.IpcSet(subnetCfg); err != nil {
-				logger.Warn("Failed to add AllowedIP %s to main tunnel: %v", subnet, err)
-			}
-		}
 		if n.config.UseNativeMainInterface {
 			if routeErr := network.AddRoutes(n.wgData.RemoteExitNodeSubnets, n.config.NativeMainInterfaceName); routeErr != nil {
 				logger.Warn("Failed to add routes for remote exit node subnets: %v", routeErr)
@@ -311,30 +288,6 @@ persistent_keepalive_interval=5`, privateKeyHex, serverKeyHex, n.wgData.ServerIP
 			n.browserGateway.SetTargets(toBrowserGatewayTargets(n.wgData.BrowserGatewayTargets))
 		}
 	}
-}
-
-// startTCPFallback lets the main tunnel use TCP when the network blocks UDP. Call
-// it once the device has its peer, before bringing it up.
-func (n *Newt) startTCPFallback(endpoint, serverKeyHex string) {
-	if n.config.DisableTCPRelay {
-		return
-	}
-	server, err := netip.ParseAddrPort(endpoint)
-	if err != nil {
-		logger.Warn("Not falling back to TCP for the main tunnel: %v", err)
-		return
-	}
-	var serverKey device.NoisePublicKey
-	if err := serverKey.FromHex(serverKeyHex); err != nil {
-		logger.Warn("Not falling back to TCP for the main tunnel: %v", err)
-		return
-	}
-	dev := n.dev
-	n.mainBind.Start(server.Addr(), func() {
-		if peer := dev.LookupPeer(serverKey); peer != nil {
-			_ = peer.SendHandshakeInitiation(false)
-		}
-	}, tcprelay.Dialer{}, n.udpBlockedServer == server.Addr())
 }
 
 // startBrowserGateway creates the browser gateway and its listener if one

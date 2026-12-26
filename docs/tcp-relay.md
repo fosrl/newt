@@ -46,6 +46,10 @@ On TCP it sends a handshake over UDP after 1 minute, then less and less often, u
 every 10 minutes. The current session keeps working over TCP meanwhile, so a failed
 try goes unnoticed.
 
+The exit node shares its device with the clients (`wireguard-device.md`), so
+`FallbackBind` only looks at packets from and to the exit node's endpoint. It has to
+start before the peer is added, which sends a handshake at once.
+
 ## Buffers
 
 Every buffer in front of the TCP connection adds delay for all traffic in the tunnel.

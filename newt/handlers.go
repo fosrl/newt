@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"slices"
 	"syscall"
 	"time"
 
@@ -22,7 +23,6 @@ import (
 	"github.com/fosrl/newt/internal/telemetry"
 	"github.com/fosrl/newt/logger"
 	"github.com/fosrl/newt/network"
-	"github.com/fosrl/newt/util"
 	"github.com/fosrl/newt/websocket"
 )
 
@@ -99,6 +99,7 @@ func (n *Newt) registerHandlers(ctx context.Context) {
 		logger.Info("Received restart message")
 		n.closeWgTunnel()
 		n.closeClients()
+		n.closeDevice()
 		n.closeSSHSessionLog()
 		if n.healthMonitor != nil {
 			n.healthMonitor.Stop()
@@ -270,28 +271,20 @@ func (n *Newt) registerHandlers(ctx context.Context) {
 			logger.Error("Error unmarshaling subnet add data: %v", err)
 			return
 		}
-		if len(data.Subnets) == 0 || n.dev == nil {
+		if len(data.Subnets) == 0 || !n.connected {
 			return
 		}
 
-		serverKeyHex, err := util.FixKey(n.wgData.PublicKey)
-		if err != nil {
-			logger.Error("Cannot add subnets: invalid server public key: %v", err)
-			return
-		}
-
-		for _, subnet := range data.Subnets {
-			subnetCfg := fmt.Sprintf("public_key=%s\nallowed_ip=%s", serverKeyHex, subnet)
-			if err := n.dev.IpcSet(subnetCfg); err != nil {
-				logger.Warn("Failed to add AllowedIP %s to main tunnel: %v", subnet, err)
-			}
+		all := append(slices.Clone(n.activeRemoteSubnets), data.Subnets...)
+		if err := n.dev.SetExitNodeAllowedIPs(n.exitNodeAllowedIPs(all)); err != nil {
+			logger.Warn("Failed to add AllowedIPs to main tunnel: %v", err)
 		}
 		if n.config.UseNativeMainInterface {
 			if err := network.AddRoutes(data.Subnets, n.config.NativeMainInterfaceName); err != nil {
 				logger.Warn("Failed to add routes for subnets: %v", err)
 			}
 		}
-		n.activeRemoteSubnets = append(n.activeRemoteSubnets, data.Subnets...)
+		n.activeRemoteSubnets = all
 		logger.Info("Added %d remote exit node subnets", len(data.Subnets))
 	})
 
@@ -310,7 +303,7 @@ func (n *Newt) registerHandlers(ctx context.Context) {
 			logger.Error("Error unmarshaling subnet update data: %v", err)
 			return
 		}
-		if n.dev == nil {
+		if !n.connected {
 			return
 		}
 
@@ -354,19 +347,9 @@ func (n *Newt) registerHandlers(ctx context.Context) {
 		}
 		n.activeRemoteSubnets = remaining
 
-		if n.dev != nil && n.wgData.PublicKey != "" {
-			serverKeyHex, err := util.FixKey(n.wgData.PublicKey)
-			if err != nil {
-				logger.Error("Cannot update WireGuard AllowedIPs: invalid server public key: %v", err)
-			} else {
-				lines := fmt.Sprintf("public_key=%s\nreplace_allowed_ips=true\nallowed_ip=%s/32",
-					serverKeyHex, n.wgData.ServerIP)
-				for _, s := range remaining {
-					lines += "\nallowed_ip=" + s
-				}
-				if err := n.dev.IpcSet(lines); err != nil {
-					logger.Warn("Failed to update WireGuard AllowedIPs after subnet removal: %v", err)
-				}
+		if n.connected {
+			if err := n.dev.SetExitNodeAllowedIPs(n.exitNodeAllowedIPs(remaining)); err != nil {
+				logger.Warn("Failed to update WireGuard AllowedIPs after subnet removal: %v", err)
 			}
 		}
 		logger.Info("Removed %d remote exit node subnets", len(data.Subnets))
@@ -963,6 +946,7 @@ func (n *Newt) registerHandlers(ctx context.Context) {
 					logger.Info("Config credentials changed (endpoint/id/secret), restarting...")
 					n.closeWgTunnel()
 					n.closeClients()
+					n.closeDevice()
 					n.closeSSHSessionLog()
 					if n.healthMonitor != nil {
 						n.healthMonitor.Stop()

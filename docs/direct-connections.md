@@ -31,7 +31,7 @@ packages from here, so changes to them affect clients too.
 Details that are easy to break:
 
 - Replies arrive on the shared socket, which is only read once the WireGuard
-  device is up. So `watchLocalEndpoints` runs at the end of `handleConfig`.
+  device is up. newt starts it before anything else (`wireguard-device.md`).
 - Newt resolves the exit node to one address before it starts punching.
   `ExitNode.Hostname` keeps the name, because the AAAA record can't be found from
   an IPv4 address. Without it, reflection never ran in newt, and only the NAT66
