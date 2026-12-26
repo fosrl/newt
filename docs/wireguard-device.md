@@ -16,8 +16,8 @@ restarts. What changes on a reconnect is the exit node peer and the main interfa
 
 ## Two interfaces
 
-The main tunnel and the clients' tunnels each keep an interface of their own, a
-netstack or a native one. This matters for access: what listens on the main tunnel
+The main tunnel and the clients' tunnels each keep an interface of their own, except
+with `--native` (below). This matters for access: what listens on the main tunnel
 (targets, browser gateway) trusts the exit node and doesn't check who connects. A
 client must never get there.
 
@@ -33,6 +33,26 @@ changes to peers have to go through `Device`. Don't call `IpcSet` around it.
   and newt logs a warning. The client gets it when the exit node loses it.
 - A client's address inside a larger subnet of the exit node works for the client,
   and the site can't reach that address behind the exit node.
+
+## Native interfaces
+
+| Option | Main tunnel | Clients |
+| --- | --- | --- |
+| none | netstack | netstack, with newt's proxy |
+| `--native-main` | OS interface | netstack, with newt's proxy |
+| `--native` | OS interface | the same OS interface |
+
+With `--native` nothing in newt checks what a client may reach. Aliases, access rules
+and SSH through newt don't work, the host routes and filters. That is why
+`--native-main` still exists and must not become another name for `--native`.
+
+The shared interface is created with the device and stays through reconnects. Only
+addresses and routes change:
+
+- The kernel would accept a client's packet to the site's address on the main tunnel.
+  The mux drops those (`SetMainAddress`), since what listens there trusts the exit node.
+- The interface has two addresses, and the exit node only accepts one of them as the
+  source. `LinuxSetRouteSource` puts it on the routes.
 
 ## Relayed clients
 
@@ -68,5 +88,5 @@ itself. That is why the queue in `netstack2/outbound.go` drops UDP when it is fu
 ## Things to know
 
 - Reconnecting keeps the source port. The main tunnel used to get a new one.
-- `wg show` lists all peers on either native interface.
+- `wg show` lists all peers on a native interface.
 - The port is `--port` or random, for both tunnels.

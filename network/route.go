@@ -237,6 +237,39 @@ func LinuxAddRoute(destination string, gateway string, interfaceName string) err
 	return nil
 }
 
+// LinuxSetRouteSource sets the source address of routes that AddRoutes added. It
+// is needed when the interface has more than one address, since Linux would use
+// the first one for all routes. Does nothing on other systems.
+func LinuxSetRouteSource(destinations []string, interfaceName string, sourceIP string) error {
+	if runtime.GOOS != "linux" {
+		return nil
+	}
+	link, err := netlink.LinkByName(interfaceName)
+	if err != nil {
+		return fmt.Errorf("failed to get interface %s: %v", interfaceName, err)
+	}
+	var errs []error
+	for _, destination := range destinations {
+		source := sourceForDestination(destination, sourceIP)
+		if source == "" {
+			continue
+		}
+		_, ipNet, err := net.ParseCIDR(strings.TrimSpace(destination))
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		route := &netlink.Route{Dst: ipNet, LinkIndex: link.Attrs().Index, Src: net.ParseIP(source)}
+		if PreferLocalRoutes {
+			route.Priority = VPNRouteMetric
+		}
+		if err := netlink.RouteReplace(route); err != nil {
+			errs = append(errs, fmt.Errorf("route to %s: %w", destination, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
 func LinuxRemoveRoute(destination string, interfaceName string) error {
 	if runtime.GOOS != "linux" {
 		return nil

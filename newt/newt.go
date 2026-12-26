@@ -48,6 +48,10 @@ type Newt struct {
 	dev      *wgdevice.Device
 	socket   *bind.SharedBind
 	mainUAPI io.Closer // control socket of the native main interface
+	// sharedUAPI is the one of the interface for both tunnels (--native)
+	sharedUAPI io.Closer
+	// nativeAddress is what setNativeAddress put on that interface
+	nativeAddress string
 	// udpBlockedServer is the exit node the last tunnel used TCP for, so that
 	// the next one doesn't have to find out again. Invalid if it used UDP.
 	udpBlockedServer netip.Addr

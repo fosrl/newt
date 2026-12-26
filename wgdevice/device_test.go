@@ -173,6 +173,33 @@ func TestTunnelsStayApart(t *testing.T) {
 	}
 }
 
+func TestSharedInterface(t *testing.T) {
+	s := newSite(t)
+	shared := tuntest.NewChannelTUN()
+	s.SetSharedInterface(shared.TUN())
+	s.SetMainAddress(netip.MustParseAddr(siteIP))
+	exitNode, client := newRemote(t, s, "0.0.0.0/0"), newRemote(t, s, "0.0.0.0/0")
+	s.connect(t, exitNode, exitNodeIP+"/32")
+	if err := s.AddClient(client.pub, []string{clientIP + "/32"}, fmt.Sprintf("127.0.0.1:%d", client.port)); err != nil {
+		t.Fatal(err)
+	}
+	s.waitForHandshake(t, client)
+
+	arrives(t, "exit node to site", exitNode.ChannelTUN, packet(exitNodeIP, siteIP), shared)
+	arrives(t, "site to exit node", shared, packet(siteIP, exitNodeIP), exitNode.ChannelTUN)
+	arrives(t, "client to site", client.ChannelTUN, packet(clientIP, siteClients), shared)
+	arrives(t, "site to client", shared, packet(siteClients, clientIP), client.ChannelTUN)
+
+	client.Outbound <- packet(clientIP, siteIP)
+	nothingAt(t, "client to the site's address on the main tunnel", shared)
+
+	// Reconnecting and new settings for the clients leave the interface alone
+	s.RemoveExitNode()
+	s.SetMainInterface(nil)
+	s.SetClientInterface(nil)
+	arrives(t, "client while disconnected from the exit node", client.ChannelTUN, packet(clientIP, siteClients), shared)
+}
+
 func TestExitNodeAndClientsChangeSeparately(t *testing.T) {
 	s := newSite(t)
 	exitNode, client := newRemote(t, s, "0.0.0.0/0"), newRemote(t, s, "0.0.0.0/0")

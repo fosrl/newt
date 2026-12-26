@@ -577,10 +577,9 @@ func Load(opts Options) (newtpkg.Config, error) {
 	fs.StringVar(&cfg.UpdownScript, "updown", cfg.UpdownScript, "Path to updown script to be called when targets are added or removed")
 	fs.StringVar(&cfg.InterfaceName, "interface", cfg.InterfaceName, "Name of the WireGuard interface")
 	fs.StringVar(&portStr, "port", portStr, "Port for client WireGuard interface")
-	fs.BoolVar(&cfg.UseNativeInterface, "native", cfg.UseNativeInterface, "Use native WireGuard interface for client tunnels")
-	fs.BoolVar(&cfg.UseNativeMainInterface, "native-main", cfg.UseNativeMainInterface, "Use native WireGuard interface for the main tunnel (instead of netstack)")
-	// making this the same as above should prevent them from running together
-	fs.StringVar(&cfg.NativeMainInterfaceName, "interface-main", cfg.NativeMainInterfaceName, "Name of the native main tunnel WireGuard interface (used with --native-main)")
+	fs.BoolVar(&cfg.UseNativeInterface, "native", cfg.UseNativeInterface, "Use a native WireGuard interface instead of a userspace network stack, for the main tunnel and the client tunnels. Clients are then up to the host's firewall and routing: aliases, access rules and SSH through newt don't apply")
+	fs.BoolVar(&cfg.UseNativeMainInterface, "native-main", cfg.UseNativeMainInterface, "Like --native, but only for the main tunnel. Clients still go through newt with its access rules")
+	fs.StringVar(&cfg.NativeMainInterfaceName, "interface-main", cfg.NativeMainInterfaceName, "Name of the WireGuard interface with --native-main. With --native it is --interface")
 	fs.BoolVar(&cfg.DisableClients, "disable-clients", cfg.DisableClients, "Disable clients on the WireGuard interface")
 	fs.BoolVar(&cfg.DisableSSH, "disable-ssh", cfg.DisableSSH, "Disable SSH auth daemon and native SSH mode (remote auth daemon still works)")
 	fs.BoolVar(&cfg.DisablePortMapping, "disable-port-mapping", cfg.DisablePortMapping, "Do not ask the router (PCP, NAT-PMP or UPnP) to forward the port clients connect to directly")
@@ -694,6 +693,12 @@ func Load(opts Options) (newtpkg.Config, error) {
 	markCLI("ad-generate-random-password", cfg.AuthDaemonGenerateRandomPassword != origADRandomPass)
 	if cfg.ConfigFile != configPath {
 		sources["config-file"] = string(sourceCLI)
+	}
+
+	// There is one interface with --native, for the main tunnel as well
+	if cfg.UseNativeInterface {
+		cfg.UseNativeMainInterface = true
+		cfg.NativeMainInterfaceName = cfg.InterfaceName
 	}
 
 	// Version check (exits process)

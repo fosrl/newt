@@ -6,10 +6,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net"
 	"net/netip"
-	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -120,9 +119,7 @@ type WireGuardService struct {
 	tun    tun.Device
 	tnet   *netstack2.Net
 	device *wgdevice.Device
-	// uapi is the control socket of the native interface
-	uapi io.Closer
-	dns  []netip.Addr
+	dns    []netip.Addr
 	// Callback for when netstack is ready
 	onNetstackReady func(*netstack2.Net)
 	// Callback for when netstack is closed
@@ -134,10 +131,13 @@ type WireGuardService struct {
 	// Proxy manager for tunnel
 	TunnelIP string
 	// The device's socket, which hole punches are sent from too
-	sharedBind         *bind.SharedBind
-	holePunchManager   *holepunch.Manager
-	peerPuncher        *holepunch.PeerPuncher
+	sharedBind       *bind.SharedBind
+	holePunchManager *holepunch.Manager
+	peerPuncher      *holepunch.PeerPuncher
+	// useNativeInterface is set when the device has a real interface instead of
+	// a netstack. interfaceName is its name.
 	useNativeInterface bool
+	nativeAddresses    []string // what this service put on it
 	// SSH server running on the clients' netstack
 	sshServer     *sshServerHandle
 	credStore     *nativessh.CredentialStore
@@ -273,6 +273,9 @@ func (s *WireGuardService) Close() {
 		}
 	}
 	s.closeInterfaceLocked()
+	if s.useNativeInterface {
+		_ = s.setNativeAddresses("", "") // the interface is newt's
+	}
 	// The socket and the device stay: the tunnel to the exit node uses them too
 	s.device = nil
 }
@@ -287,10 +290,6 @@ func (s *WireGuardService) closeInterfaceLocked() {
 	if s.wgTesterServer != nil {
 		s.wgTesterServer.Stop()
 		s.wgTesterServer = nil
-	}
-	if s.uapi != nil {
-		_ = s.uapi.Close()
-		s.uapi = nil
 	}
 	// Flush access logs before tearing down the tunnel
 	if s.tnet != nil {
@@ -876,50 +875,11 @@ func (s *WireGuardService) ensureWireguardInterface(wgconfig WgConfig) error {
 	s.closeInterfaceLocked()
 
 	if s.useNativeInterface {
-		// Create native TUN device
-		var interfaceName = s.interfaceName
-		if runtime.GOOS == "darwin" {
-			interfaceName, err = network.FindUnusedUTUN()
-			if err != nil {
-				s.mu.Unlock()
-				return fmt.Errorf("failed to find unused utun: %v", err)
-			}
-		}
-
-		s.tun, err = tun.CreateTUN(interfaceName, s.mtu)
-		if err != nil {
-			s.mu.Unlock()
-			return fmt.Errorf("failed to create native TUN device: %v", err)
-		}
-
-		// Get the real interface name (may differ on some platforms)
-		if realName, err := s.tun.Name(); err == nil {
-			interfaceName = realName
-		}
-
+		// newt has put the interface on the device already
 		s.TunnelIP = tunnelIP.String()
-		// s.tnet is nil for native interface - proxy features not available
-		s.tnet = nil
-
-		s.device.SetClientInterface(s.tun)
-		if s.uapi, err = s.device.ServeUAPI(interfaceName); err != nil {
-			logger.Error("Failed to listen on uapi socket: %v", err)
-		} else {
-			logger.Info("UAPI listener started")
-		}
-
-		// Configure the network interface with IP address
-		if err := network.ConfigureInterface(interfaceName, interfaceAddress, s.mtu); err != nil {
+		if err := s.setNativeAddresses(interfaceAddress, interfaceAddressV6); err != nil {
 			s.mu.Unlock()
 			return fmt.Errorf("failed to configure interface: %v", err)
-		}
-		// Clients reach IPv6 resources through the host's own IPv6
-		// forwarding, which needs the route to their tunnel addresses that
-		// this address's prefix provides.
-		if interfaceAddressV6 != "" {
-			if err := network.AddSecondaryAddress(interfaceName, interfaceAddressV6); err != nil {
-				logger.Warn("Failed to add IPv6 address %s to %s, clients will not reach IPv6 resources: %v", interfaceAddressV6, interfaceName, err)
-			}
 		}
 
 		s.wgTesterServer = wgtester.NewServer("0.0.0.0", s.Port, s.newtId) // TODO: maybe make this the same ip of the wg server?
@@ -928,7 +888,7 @@ func (s *WireGuardService) ensureWireguardInterface(wgconfig WgConfig) error {
 			logger.Error("Failed to start WireGuard tester server: %v", err)
 		}
 
-		logger.Info("WireGuard native device created and configured on %s", interfaceName)
+		logger.Info("Clients use the native interface %s", s.interfaceName)
 
 		s.mu.Unlock()
 		return nil
@@ -1003,6 +963,37 @@ func (s *WireGuardService) ensureWireguardInterface(wgconfig WgConfig) error {
 		}
 	}
 
+	return nil
+}
+
+// setNativeAddresses puts the site's addresses on the clients' tunnel on the native
+// interface, and takes away the ones it had before. Empty ones are left out.
+func (s *WireGuardService) setNativeAddresses(ipv4, ipv6 string) error {
+	wanted := []string{ipv4, ipv6}
+	s.nativeAddresses = slices.DeleteFunc(s.nativeAddresses, func(old string) bool {
+		if slices.Contains(wanted, old) {
+			return false
+		}
+		if err := network.RemoveSecondaryAddress(s.interfaceName, old); err != nil {
+			logger.Warn("Failed to remove address %s from %s: %v", old, s.interfaceName, err)
+		}
+		return true
+	})
+	if ipv4 != "" && !slices.Contains(s.nativeAddresses, ipv4) {
+		if err := network.ConfigureInterface(s.interfaceName, ipv4, s.mtu); err != nil {
+			return err
+		}
+		s.nativeAddresses = append(s.nativeAddresses, ipv4)
+	}
+	// Clients reach IPv6 resources through the host's own IPv6 forwarding, which
+	// needs the route to their tunnel addresses that this address's prefix provides.
+	if ipv6 != "" && !slices.Contains(s.nativeAddresses, ipv6) {
+		if err := network.AddSecondaryAddress(s.interfaceName, ipv6); err != nil {
+			logger.Warn("Failed to add IPv6 address %s to %s, clients will not reach IPv6 resources: %v", ipv6, s.interfaceName, err)
+		} else {
+			s.nativeAddresses = append(s.nativeAddresses, ipv6)
+		}
+	}
 	return nil
 }
 

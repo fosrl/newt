@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/netip"
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -21,11 +22,14 @@ const (
 // mux is the TUN device WireGuard sees. Behind it are the two tunnels, which can
 // be replaced while WireGuard keeps running.
 type mux struct {
-	mtu       int
-	owners    *owners
-	sides     [2]side
-	batches   chan *batch // read from the tunnels, on their way to WireGuard
-	pending   *batch      // what the last Read had no room for
+	mtu    int
+	owners *owners
+	sides  [2]side
+	// shared takes the place of both sides while something is attached to it
+	shared    side
+	mainAddr  atomic.Pointer[netip.Addr] // see Device.SetMainAddress
+	batches   chan *batch                // read from the tunnels, on their way to WireGuard
+	pending   *batch                     // what the last Read had no room for
 	events    chan tun.Event
 	closed    chan struct{}
 	closeOnce sync.Once
@@ -65,8 +69,7 @@ func newMux(mtu int, owners *owners) *mux {
 
 // attach puts dev on a side in place of what is there, which gets closed. The
 // mux closes dev later. With nil the side stays empty and drops its packets.
-func (m *mux) attach(which sideID, dev tun.Device) {
-	s := &m.sides[which]
+func (m *mux) attach(s *side, dev tun.Device) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if old := s.current.Swap(nil); old != nil {
@@ -206,7 +209,12 @@ func (m *mux) Write(bufs [][]byte, offset int) (int, error) {
 }
 
 func (m *mux) write(which sideID, bufs [][]byte, offset int) error {
-	a := m.sides[which].current.Load()
+	a := m.shared.current.Load()
+	if a == nil {
+		a = m.sides[which].current.Load()
+	} else if which == clientSide {
+		bufs = m.withoutMainAddr(bufs, offset)
+	}
 	if a == nil || len(bufs) == 0 {
 		return nil
 	}
@@ -219,12 +227,30 @@ func (m *mux) write(which sideID, bufs [][]byte, offset int) error {
 	}
 }
 
+// withoutMainAddr leaves out the packets to the site's address on the main tunnel.
+func (m *mux) withoutMainAddr(bufs [][]byte, offset int) [][]byte {
+	addr := m.mainAddr.Load()
+	if addr == nil {
+		return bufs
+	}
+	forbidden := func(buf []byte) bool {
+		to, ok := destinationOf(buf[offset:])
+		return ok && to == *addr
+	}
+	if !slices.ContainsFunc(bufs, forbidden) {
+		return bufs
+	}
+	// WireGuard still owns bufs
+	return slices.DeleteFunc(slices.Clone(bufs), forbidden)
+}
+
 // Close implements tun.Device.
 func (m *mux) Close() error {
 	m.closeOnce.Do(func() {
 		close(m.closed)
-		m.attach(mainSide, nil)
-		m.attach(clientSide, nil)
+		m.attach(&m.sides[mainSide], nil)
+		m.attach(&m.sides[clientSide], nil)
+		m.attach(&m.shared, nil)
 		close(m.events)
 	})
 	return nil
@@ -260,6 +286,17 @@ func sourceOf(packet []byte) (netip.Addr, bool) {
 		return netip.AddrFrom4([4]byte(packet[12:16])), true
 	case len(packet) >= 40 && packet[0]>>4 == 6:
 		return netip.AddrFrom16([16]byte(packet[8:24])), true
+	}
+	return netip.Addr{}, false
+}
+
+// destinationOf returns the destination address of an IP packet.
+func destinationOf(packet []byte) (netip.Addr, bool) {
+	switch {
+	case len(packet) >= 20 && packet[0]>>4 == 4:
+		return netip.AddrFrom4([4]byte(packet[16:20])), true
+	case len(packet) >= 40 && packet[0]>>4 == 6:
+		return netip.AddrFrom16([16]byte(packet[24:40])), true
 	}
 	return netip.Addr{}, false
 }

@@ -280,7 +280,7 @@ func (n *Newt) registerHandlers(ctx context.Context) {
 			logger.Warn("Failed to add AllowedIPs to main tunnel: %v", err)
 		}
 		if n.config.UseNativeMainInterface {
-			if err := network.AddRoutes(data.Subnets, n.config.NativeMainInterfaceName); err != nil {
+			if err := n.addNativeRoutes(data.Subnets); err != nil {
 				logger.Warn("Failed to add routes for subnets: %v", err)
 			}
 		}

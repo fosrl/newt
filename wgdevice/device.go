@@ -105,10 +105,19 @@ func (d *Device) Close() {
 // SetMainInterface makes dev the interface of the tunnel to the exit node, and
 // SetClientInterface that of the clients' tunnels. The interface that was there
 // before is closed. nil only closes that one.
-func (d *Device) SetMainInterface(dev tun.Device) { d.mux.attach(mainSide, dev) }
+func (d *Device) SetMainInterface(dev tun.Device) { d.mux.attach(&d.mux.sides[mainSide], dev) }
 
 // SetClientInterface is described at SetMainInterface.
-func (d *Device) SetClientInterface(dev tun.Device) { d.mux.attach(clientSide, dev) }
+func (d *Device) SetClientInterface(dev tun.Device) { d.mux.attach(&d.mux.sides[clientSide], dev) }
+
+// SetSharedInterface makes dev the interface of both, in place of the other two.
+// It is a real one, and what comes from clients is up to the host's firewall and
+// routing, except that they can't reach the address given to SetMainAddress.
+func (d *Device) SetSharedInterface(dev tun.Device) { d.mux.attach(&d.mux.shared, dev) }
+
+// SetMainAddress sets the site's address on the main tunnel. Set it before
+// anything listens there.
+func (d *Device) SetMainAddress(addr netip.Addr) { d.mux.mainAddr.Store(&addr) }
 
 // ExitNode is how to reach an exit node.
 type ExitNode struct {

@@ -100,7 +100,9 @@ func (n *Newt) handleConnect(ctx context.Context, msg websocket.WSMessage) {
 	n.dev.SetMainInterface(nil)
 
 	var mainTun wtun.Device
-	if n.config.UseNativeMainInterface {
+	if n.config.UseNativeInterface {
+		n.tnet = nil // the shared interface is there already
+	} else if n.config.UseNativeMainInterface {
 		mainIfName := n.config.NativeMainInterfaceName
 		if runtime.GOOS == "darwin" {
 			mainIfName, err = network.FindUnusedUTUN()
@@ -138,7 +140,9 @@ func (n *Newt) handleConnect(ctx context.Context, msg websocket.WSMessage) {
 
 	n.setDownstreamTNetstack(n.tnet)
 
-	n.dev.SetMainInterface(mainTun)
+	if mainTun != nil {
+		n.dev.SetMainInterface(mainTun)
+	}
 
 	host, _, err := net.SplitHostPort(n.wgData.Endpoint)
 	if err != nil {
@@ -180,23 +184,25 @@ func (n *Newt) handleConnect(ctx context.Context, msg websocket.WSMessage) {
 	}
 
 	if n.config.UseNativeMainInterface {
-		if cfgErr := network.ConfigureInterface(n.config.NativeMainInterfaceName, n.wgData.TunnelIP+"/32", n.config.MTU); cfgErr != nil {
+		if cfgErr := n.setNativeAddress(); cfgErr != nil {
 			logger.Error("Failed to configure native main tunnel interface: %v", cfgErr)
 		}
-		if routeErr := network.AddRoutes([]string{n.wgData.ServerIP + "/32"}, n.config.NativeMainInterfaceName); routeErr != nil {
+		if routeErr := n.addNativeRoutes([]string{n.wgData.ServerIP + "/32"}); routeErr != nil {
 			logger.Warn("Failed to add route for main tunnel server IP: %v", routeErr)
 		}
-		if n.mainUAPI, err = n.dev.ServeUAPI(n.config.NativeMainInterfaceName); err != nil {
-			logger.Warn("Main tunnel UAPI listen error: %v", err)
-		} else {
-			logger.Debug("Main tunnel UAPI listener started on %s", n.config.NativeMainInterfaceName)
+		if !n.config.UseNativeInterface {
+			if n.mainUAPI, err = n.dev.ServeUAPI(n.config.NativeMainInterfaceName); err != nil {
+				logger.Warn("Main tunnel UAPI listen error: %v", err)
+			} else {
+				logger.Debug("Main tunnel UAPI listener started on %s", n.config.NativeMainInterfaceName)
+			}
 		}
 	}
 
 	n.activeRemoteSubnets = nil
 	if len(n.wgData.RemoteExitNodeSubnets) > 0 {
 		if n.config.UseNativeMainInterface {
-			if routeErr := network.AddRoutes(n.wgData.RemoteExitNodeSubnets, n.config.NativeMainInterfaceName); routeErr != nil {
+			if routeErr := n.addNativeRoutes(n.wgData.RemoteExitNodeSubnets); routeErr != nil {
 				logger.Warn("Failed to add routes for remote exit node subnets: %v", routeErr)
 			}
 		}

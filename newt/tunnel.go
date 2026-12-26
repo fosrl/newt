@@ -2,6 +2,8 @@ package newt
 
 import (
 	"fmt"
+	"net/netip"
+	"runtime"
 
 	"github.com/fosrl/newt/bind"
 	"github.com/fosrl/newt/logger"
@@ -9,6 +11,7 @@ import (
 	"github.com/fosrl/newt/util"
 	"github.com/fosrl/newt/wgdevice"
 	"golang.zx2c4.com/wireguard/device"
+	wtun "golang.zx2c4.com/wireguard/tun"
 )
 
 // updateRemoteExitNodeSubnets replaces the set of active remote exit node
@@ -49,7 +52,7 @@ func (n *Newt) updateRemoteExitNodeSubnets(subnets []string) {
 			}
 		}
 		if len(toAdd) > 0 {
-			if err := network.AddRoutes(toAdd, n.config.NativeMainInterfaceName); err != nil {
+			if err := n.addNativeRoutes(toAdd); err != nil {
 				logger.Warn("Failed to add new subnet routes: %v", err)
 			}
 		}
@@ -92,12 +95,86 @@ func (n *Newt) openDevice() error {
 		return err
 	}
 	n.socket = socket
+	if n.config.UseNativeInterface {
+		if err := n.openSharedInterface(); err != nil {
+			n.dev.Close()
+			return fmt.Errorf("create native interface: %w", err)
+		}
+	}
 	logger.Debug("WireGuard listens on UDP port %d", port)
 	return nil
 }
 
+// openSharedInterface creates the interface that both tunnels use with --native. It
+// stays as long as the device. The addresses come later, from the server.
+func (n *Newt) openSharedInterface() error {
+	name := n.config.InterfaceName
+	if runtime.GOOS == "darwin" {
+		var err error
+		if name, err = network.FindUnusedUTUN(); err != nil {
+			return fmt.Errorf("find an unused utun: %w", err)
+		}
+	}
+	shared, err := wtun.CreateTUN(name, n.config.MTU)
+	if err != nil {
+		return err
+	}
+	if realName, err := shared.Name(); err == nil {
+		name = realName
+	}
+	n.config.InterfaceName, n.config.NativeMainInterfaceName = name, name
+	n.dev.SetSharedInterface(shared)
+	if n.sharedUAPI, err = n.dev.ServeUAPI(name); err != nil {
+		logger.Warn("Failed to listen on the control socket of %s: %v", name, err)
+	}
+	return nil
+}
+
+// setNativeAddress puts the site's address on the main tunnel on the native
+// interface. On the shared one it replaces the address from the last connection.
+func (n *Newt) setNativeAddress() error {
+	addr := n.wgData.TunnelIP + "/32"
+	if parsed, err := netip.ParseAddr(n.wgData.TunnelIP); err != nil {
+		return err
+	} else {
+		n.dev.SetMainAddress(parsed)
+	}
+	if !n.config.UseNativeInterface {
+		return network.ConfigureInterface(n.config.NativeMainInterfaceName, addr, n.config.MTU)
+	}
+	if n.nativeAddress == addr {
+		return nil
+	}
+	if n.nativeAddress != "" {
+		if err := network.RemoveSecondaryAddress(n.config.NativeMainInterfaceName, n.nativeAddress); err != nil {
+			logger.Warn("Failed to remove the old tunnel address %s: %v", n.nativeAddress, err)
+		}
+		n.nativeAddress = ""
+	}
+	if err := network.ConfigureInterface(n.config.NativeMainInterfaceName, addr, n.config.MTU); err != nil {
+		return err
+	}
+	n.nativeAddress = addr
+	return nil
+}
+
+// addNativeRoutes routes subnets through the main tunnel. The exit node only
+// accepts packets from the site's address on that tunnel, and the interface can
+// have the clients' one too.
+func (n *Newt) addNativeRoutes(subnets []string) error {
+	name := n.config.NativeMainInterfaceName
+	if err := network.AddRoutesWithSource(subnets, name, n.wgData.TunnelIP); err != nil {
+		return err
+	}
+	return network.LinuxSetRouteSource(subnets, name, n.wgData.TunnelIP)
+}
+
 // closeDevice closes the WireGuard device and its socket. Close the clients first.
 func (n *Newt) closeDevice() {
+	if n.sharedUAPI != nil {
+		_ = n.sharedUAPI.Close()
+		n.sharedUAPI = nil
+	}
 	if n.dev != nil {
 		n.dev.Close()
 	}
