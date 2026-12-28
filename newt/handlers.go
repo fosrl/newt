@@ -910,7 +910,7 @@ func (n *Newt) registerHandlers(ctx context.Context) {
 						"config":     target.Config,
 					}
 				}
-				logger.Debug("Reconnected: resending health check status for %d targets", len(healthStatuses))
+				logger.Info("Reconnected: resending health check status for %d targets", len(healthStatuses))
 				if err := n.client.SendMessage("newt/healthcheck/status", map[string]interface{}{
 					"targets": healthStatuses,
 				}); err != nil {

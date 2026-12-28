@@ -327,6 +327,25 @@ func (m *Monitor) RemoveTargetsByID(ids ...int) error {
 	return m.RemoveTargets(ids)
 }
 
+// ResendStatus reports the current status of all targets every interval until
+// ctx is done, whether or not anything changed. The server's copy can go stale
+// without a change here: a write can fail, or it marks every target unhealthy
+// while it thinks the site is offline.
+func (m *Monitor) ResendStatus(ctx context.Context, interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if targets := m.GetTargets(); len(targets) > 0 && m.callback != nil {
+				m.callback(targets)
+			}
+		}
+	}
+}
+
 // GetTargets returns a copy of all targets
 func (m *Monitor) GetTargets() map[int]*Target {
 	m.mutex.RLock()

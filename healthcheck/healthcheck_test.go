@@ -1,6 +1,7 @@
 package healthcheck
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -80,4 +81,33 @@ func splitHostPort(t *testing.T, rawURL string) (string, int) {
 		t.Fatalf("bad port in %q: %v", rawURL, err)
 	}
 	return hp[:i], port
+}
+
+// The status has to reach the server again even when no target changed, since
+// the first report can be lost.
+func TestResendStatusWithoutChange(t *testing.T) {
+	reports := make(chan map[int]*Target, 10)
+	m := NewMonitor(func(targets map[int]*Target) { reports <- targets }, false)
+	defer m.Stop()
+
+	// Disabled, so nothing but the resend reports it
+	if err := m.AddTarget(Config{ID: 1}); err != nil {
+		t.Fatal(err)
+	}
+	m.targets[1].Status = StatusHealthy
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go m.ResendStatus(ctx, 10*time.Millisecond)
+
+	for i := 0; i < 2; i++ {
+		select {
+		case targets := <-reports:
+			if targets[1] == nil || targets[1].Status != StatusHealthy {
+				t.Fatalf("report %d: got %+v, want target 1 healthy", i, targets[1])
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("report %d never arrived", i)
+		}
+	}
 }

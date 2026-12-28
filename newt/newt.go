@@ -26,6 +26,10 @@ import (
 	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 )
 
+// healthStatusResendInterval is how often the current health check status is
+// sent to the server again when nothing changed.
+const healthStatusResendInterval = time.Minute
+
 // Newt holds all runtime state for a newt tunnel instance.
 type Newt struct {
 	config      Config
@@ -231,6 +235,8 @@ func (n *Newt) Start(ctx context.Context) {
 		logger.Fatal("Failed to connect to server: %v", err)
 	}
 	defer n.client.Close()
+
+	go n.healthMonitor.ResendStatus(ctx, healthStatusResendInterval)
 
 	if n.config.DockerSocket != "" {
 		logger.Debug("Initializing Docker event monitoring")
