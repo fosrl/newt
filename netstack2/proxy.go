@@ -115,7 +115,23 @@ type destKey struct {
 type natState struct {
 	originalDst netip.Addr // Original destination before DNAT
 	rewrittenTo netip.Addr // The address we rewrote to
+
+	key        connKey        // This entry's key in natTable
+	reverseKey reverseConnKey // This entry's key in reverseNatTable
+
+	// synSeq is the sequence number of the SYN that opened a TCP connection
+	// (valid when hasSYN is set). It tells a retransmitted SYN from a new
+	// connection that reuses the source port.
+	synSeq uint32
+	hasSYN bool
 }
+
+// natLingerTimeout is how long a closed TCP connection keeps its NAT state.
+// The client's last ACK (and any retransmission) arrives after the handler
+// returns. Without the state it would be resolved again and leave an entry that
+// no handler releases. A new connection on the same tuple does not wait for
+// this: its SYN is resolved afresh.
+const natLingerTimeout = 2 * time.Minute
 
 // ProxyHandler handles packet injection and extraction for promiscuous mode
 type ProxyHandler struct {
@@ -380,11 +396,39 @@ func (p *ProxyHandler) SetHTTPRequestLogSender(fn SendFunc) {
 	p.httpRequestLogger.SetSendFunc(fn)
 }
 
-// releaseConnectionState removes the per-connection NAT state for a single
-// (srcIP, srcPort, dstIP, dstPort, proto) tuple. Callers must only invoke
-// this once that exact connection has fully closed (both directions torn
-// down), since a new connection can never be accepted on the same 5-tuple
-// before then.
+// connectionState returns the NAT state of a connection as a TCP/UDP handler
+// sees it, or nil if the connection is not subject to DNAT. dstIP is the
+// rewritten address, except for loopback targets, whose packets keep their
+// original destination.
+func (p *ProxyHandler) connectionState(srcIP string, srcPort uint16, dstIP string, dstPort uint16, proto uint8) *natState {
+	if p == nil || !p.enabled {
+		return nil
+	}
+
+	p.natMu.RLock()
+	defer p.natMu.RUnlock()
+
+	if entry, ok := p.reverseNatTable[reverseConnKey{
+		rewrittenTo:     dstIP,
+		originalSrcIP:   srcIP,
+		originalSrcPort: srcPort,
+		originalDstPort: dstPort,
+		proto:           proto,
+	}]; ok {
+		return entry
+	}
+	return p.natTable[connKey{
+		srcIP:   srcIP,
+		srcPort: srcPort,
+		dstIP:   dstIP,
+		dstPort: dstPort,
+		proto:   proto,
+	}]
+}
+
+// releaseConnectionState removes the NAT state of a connection that has ended,
+// as returned by connectionState when it started. State that a newer
+// connection on the same tuple has since installed is left alone.
 //
 // This intentionally does NOT touch destRewriteTable/resourceTable: those
 // are keyed without srcPort (destKey), so they are shared across every
@@ -393,36 +437,20 @@ func (p *ProxyHandler) SetHTTPRequestLogSender(fn SendFunc) {
 // first packet already refreshes them via HandleIncomingPacket - and
 // deleting them here on a single connection's close could break other
 // connections still in flight to the same destination.
-func (p *ProxyHandler) releaseConnectionState(srcIP string, srcPort uint16, dstIP string, dstPort uint16, proto uint8) {
-	if p == nil || !p.enabled {
+func (p *ProxyHandler) releaseConnectionState(entry *natState) {
+	if p == nil || entry == nil {
 		return
-	}
-
-	key := connKey{
-		srcIP:   srcIP,
-		srcPort: srcPort,
-		dstIP:   dstIP,
-		dstPort: dstPort,
-		proto:   proto,
 	}
 
 	p.natMu.Lock()
 	defer p.natMu.Unlock()
 
-	entry, ok := p.natTable[key]
-	if !ok {
-		return
+	if p.natTable[entry.key] == entry {
+		delete(p.natTable, entry.key)
 	}
-	delete(p.natTable, key)
-
-	reverseKey := reverseConnKey{
-		rewrittenTo:     entry.rewrittenTo.String(),
-		originalSrcIP:   srcIP,
-		originalSrcPort: srcPort,
-		originalDstPort: dstPort,
-		proto:           proto,
+	if p.reverseNatTable[entry.reverseKey] == entry {
+		delete(p.reverseNatTable, entry.reverseKey)
 	}
-	delete(p.reverseNatTable, reverseKey)
 }
 
 // LookupDestinationRewrite looks up the rewritten destination for a connection
@@ -675,10 +703,16 @@ func (p *ProxyHandler) HandleIncomingPacket(packet []byte) bool {
 			// Create connection tracking key using original destination
 			// This allows us to check if we've already resolved for this connection
 			var srcPort uint16
+			var synSeq uint32
+			var isSYN bool
 			switch protocol {
 			case header.TCPProtocolNumber:
 				tcpHeader := header.TCP(packet[headerLen:])
 				srcPort = tcpHeader.SourcePort()
+				if len(tcpHeader) >= header.TCPMinimumSize {
+					isSYN = tcpHeader.Flags()&(header.TCPFlagSyn|header.TCPFlagAck) == header.TCPFlagSyn
+					synSeq = tcpHeader.SequenceNumber()
+				}
 			case header.UDPProtocolNumber:
 				udpHeader := header.UDP(packet[headerLen:])
 				srcPort = udpHeader.SourcePort()
@@ -713,6 +747,13 @@ func (p *ProxyHandler) HandleIncomingPacket(packet []byte) bool {
 			existingEntry, exists := p.natTable[key]
 			p.natMu.RUnlock()
 
+			// A SYN that is not a retransmission opens a new connection, so
+			// state left by an earlier one on this tuple must not decide where
+			// it goes: the target may have moved since.
+			if exists && isSYN && !(existingEntry.hasSYN && existingEntry.synSeq == synSeq) {
+				exists = false
+			}
+
 			var newDst netip.Addr
 			if exists {
 				// Use the previously resolved address for this connection
@@ -734,23 +775,25 @@ func (p *ProxyHandler) HandleIncomingPacket(packet []byte) bool {
 				}
 
 				// Store NAT state for this connection
-				p.natMu.Lock()
 				natEntry := &natState{
 					originalDst: dstAddr,
 					rewrittenTo: newDst,
+					key:         key,
+					// Key for O(1) reply packet lookups:
+					// (rewrittenTo, originalSrcIP, originalSrcPort, originalDstPort, proto)
+					reverseKey: reverseConnKey{
+						rewrittenTo:     newDst.String(),
+						originalSrcIP:   srcAddr.String(),
+						originalSrcPort: srcPort,
+						originalDstPort: dstPort,
+						proto:           uint8(protocol),
+					},
+					synSeq: synSeq,
+					hasSYN: isSYN,
 				}
+				p.natMu.Lock()
 				p.natTable[key] = natEntry
-
-				// Create reverse lookup key for O(1) reply packet lookups
-				// Key: (rewrittenTo, originalSrcIP, originalSrcPort, originalDstPort, proto)
-				reverseKey := reverseConnKey{
-					rewrittenTo:     newDst.String(),
-					originalSrcIP:   srcAddr.String(),
-					originalSrcPort: srcPort,
-					originalDstPort: dstPort,
-					proto:           uint8(protocol),
-				}
-				p.reverseNatTable[reverseKey] = natEntry
+				p.reverseNatTable[natEntry.reverseKey] = natEntry
 
 				// Store destination rewrite for handler lookups
 				p.destRewriteTable[dKey] = newDst
