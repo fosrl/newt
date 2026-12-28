@@ -718,6 +718,25 @@ func (p *ProxyHandler) HandleIncomingPacket(packet []byte) bool {
 				// Use the previously resolved address for this connection
 				newDst = existingEntry.rewrittenTo
 				logger.Debug("Using existing NAT entry for connection: %s -> %s", dstAddr, newDst)
+
+				// Aliases of one destination share a reverse entry per source
+				// port. The entry of an earlier connection can name another
+				// alias, so a new connection takes the reverse entry back.
+				// Otherwise its replies carry the other alias as their source
+				// and the client drops them. One entry cannot serve two
+				// connections, so a client that holds one source port open to
+				// two aliases at once loses the older connection.
+				if startsFlow(protocol, packet[headerLen:]) {
+					p.natMu.Lock()
+					p.reverseNatTable[reverseConnKey{
+						rewrittenTo:     newDst.String(),
+						originalSrcIP:   srcAddr.String(),
+						originalSrcPort: srcPort,
+						originalDstPort: dstPort,
+						proto:           uint8(protocol),
+					}] = existingEntry
+					p.natMu.Unlock()
+				}
 			} else {
 				// New connection - resolve the rewrite address
 				var err error
@@ -805,6 +824,18 @@ func (p *ProxyHandler) HandleIncomingPacket(packet []byte) bool {
 
 	// logger.Debug("HandleIncomingPacket: No matching rule for %s -> %s (proto=%d, port=%d)",
 	// srcAddr, dstAddr, protocol, dstPort)
+	return false
+}
+
+// startsFlow reports whether a transport segment can begin a flow: a TCP SYN
+// without ACK, or any UDP datagram, which has no such mark.
+func startsFlow(protocol tcpip.TransportProtocolNumber, segment []byte) bool {
+	switch protocol {
+	case header.TCPProtocolNumber:
+		return header.TCP(segment).Flags()&(header.TCPFlagSyn|header.TCPFlagAck) == header.TCPFlagSyn
+	case header.UDPProtocolNumber:
+		return true
+	}
 	return false
 }
 
