@@ -754,8 +754,20 @@ jobs:
             echo "Resolved DH_REF=${DOCKERHUB_IMAGE}@${DH_DIGEST}"
           fi
 
+      # actions/attest ignores DOCKER_CONFIG and only reads $HOME/.docker/config.json,
+      # so give it a temporary HOME holding the config the login steps wrote to.
+      - name: Prepare registry credentials for attestation
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "${RUNNER_TEMP}/attest-home/.docker"
+          cp "${DOCKER_CONFIG:-$HOME/.docker}/config.json" "${RUNNER_TEMP}/attest-home/.docker/config.json"
+
       - name: Attest build provenance (GHCR) (digest)
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        env:
+          HOME: ${{ runner.temp }}/attest-home
         with:
           subject-name: ${{ env.GHCR_IMAGE }}
           subject-digest: ${{ env.GHCR_DIGEST }}
@@ -766,6 +778,8 @@ jobs:
         continue-on-error: true
         if: ${{ env.DH_DIGEST != '' }}
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        env:
+          HOME: ${{ runner.temp }}/attest-home
         with:
           subject-name: index.docker.io/${{ github.repository_owner }}/${{ github.event.repository.name }}
           subject-digest: ${{ env.DH_DIGEST }}
