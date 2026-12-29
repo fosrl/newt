@@ -722,23 +722,9 @@ func (c *Client) setupTLS() (*tls.Config, error) {
 
 		// Load CA certificates for remote validation if specified
 		if len(c.tlsConfig.CAFiles) > 0 {
-			logger.Debug("Loading CA certificates: %v", c.tlsConfig.CAFiles)
-			caCertPool := x509.NewCertPool()
-			for _, caFile := range c.tlsConfig.CAFiles {
-				caCert, err := os.ReadFile(caFile)
-				if err != nil {
-					return nil, fmt.Errorf("failed to read CA file %s: %w", caFile, err)
-				}
-
-				// Try to parse as PEM first, then DER
-				if !caCertPool.AppendCertsFromPEM(caCert) {
-					// If PEM parsing failed, try DER
-					cert, err := x509.ParseCertificate(caCert)
-					if err != nil {
-						return nil, fmt.Errorf("failed to parse CA certificate from %s: %w", caFile, err)
-					}
-					caCertPool.AddCert(cert)
-				}
+			caCertPool, err := loadCAFiles(c.tlsConfig.CAFiles)
+			if err != nil {
+				return nil, err
 			}
 			tlsConfig.RootCAs = caCertPool
 		}
@@ -758,7 +744,40 @@ func (c *Client) setupTLS() (*tls.Config, error) {
 		return loadClientCertificate(c.config.TlsClientCert)
 	}
 
+	// A private CA can also be given without a client certificate
+	if len(c.tlsConfig.CAFiles) > 0 {
+		caCertPool, err := loadCAFiles(c.tlsConfig.CAFiles)
+		if err != nil {
+			return nil, err
+		}
+		tlsConfig.RootCAs = caCertPool
+		return tlsConfig, nil
+	}
+
 	return nil, nil
+}
+
+// loadCAFiles reads PEM or DER CA certificates into a new pool
+func loadCAFiles(caFiles []string) (*x509.CertPool, error) {
+	logger.Debug("Loading CA certificates: %v", caFiles)
+	caCertPool := x509.NewCertPool()
+	for _, caFile := range caFiles {
+		caCert, err := os.ReadFile(caFile)
+		if err != nil {
+			return nil, fmt.Errorf("failed to read CA file %s: %w", caFile, err)
+		}
+
+		// Try to parse as PEM first, then DER
+		if !caCertPool.AppendCertsFromPEM(caCert) {
+			// If PEM parsing failed, try DER
+			cert, err := x509.ParseCertificate(caCert)
+			if err != nil {
+				return nil, fmt.Errorf("failed to parse CA certificate from %s: %w", caFile, err)
+			}
+			caCertPool.AddCert(cert)
+		}
+	}
+	return caCertPool, nil
 }
 
 // setupPKCS12TLS loads TLS configuration from PKCS12 file

@@ -137,6 +137,11 @@ func Init(ctx context.Context, cfg Config) (*Newt, error) {
 			PKCS12File: cfg.TLSPrivateKey,
 		})
 		logger.Debug("Using PKCS12 file for mTLS: %s", cfg.TLSPrivateKey)
+	} else if len(cfg.TLSClientCAs) > 0 {
+		n.tlsOpt = websocket.WithTLSConfig(websocket.TLSConfig{
+			CAFiles: cfg.TLSClientCAs,
+		})
+		logger.Debug("Using CA files without a client certificate: %v", cfg.TLSClientCAs)
 	}
 
 	client, err := websocket.NewClient(
