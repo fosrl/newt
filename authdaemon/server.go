@@ -100,8 +100,8 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 
 // NewServer builds a new auth-daemon server from cfg. Port, PresharedKey, CACertPath, and PrincipalsFilePath are required (no defaults).
 func NewServer(cfg Config) (*Server, error) {
-	if runtime.GOOS != "linux" {
-		return nil, fmt.Errorf("auth-daemon is only supported on Linux, not %s", runtime.GOOS)
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		return nil, fmt.Errorf("auth-daemon is only supported on Linux and macOS, not %s", runtime.GOOS)
 	}
 	if !cfg.DisableHTTPS {
 		if cfg.Port <= 0 {

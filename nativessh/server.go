@@ -130,7 +130,7 @@ func NewServer(cfg ServerConfig) *Server {
 
 // buildSSHConfig builds the ssh.ServerConfig with multi-method authentication:
 //  1. Public key: host ~/.ssh/authorized_keys, then CA certificate.
-//  2. Password: system PAM stack (Linux only).
+//  2. Password: host account password (Linux and macOS).
 func (s *Server) buildSSHConfig() (*ssh.ServerConfig, error) {
 	hostSigner, err := generateHostKey()
 	if err != nil {
@@ -315,7 +315,9 @@ func (s *Server) handleSession(ch ssh.Channel, requests <-chan *ssh.Request, use
 		}
 	}
 
-	if sess != nil && !started {
+	// The channel is gone, so make sure the shell is too: a client that drops
+	// the connection never sends it an exit.
+	if sess != nil {
 		sess.Close() //nolint:errcheck
 	}
 }
@@ -354,6 +356,8 @@ func (s *Server) runExecAs(ch ssh.Channel, username, command string) {
 		}
 	}
 
+	groups = limitGroups(uint32(gid), groups)
+
 	homeDir := userWorkDir(u.HomeDir, uint32(uid), uint32(gid), groups)
 
 	cmd := exec.Command("/bin/sh", "-c", command)
@@ -371,12 +375,11 @@ func (s *Server) runExecAs(ch ssh.Channel, username, command string) {
 			Groups: groups,
 		},
 	}
-	cmd.Stdin = ch
 	cmd.Stdout = ch
 	cmd.Stderr = ch.Stderr()
 
 	exitCode := 0
-	if err := cmd.Run(); err != nil {
+	if err := runWithStdin(cmd, ch); err != nil {
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) {
 			exitCode = exitErr.ExitCode()
@@ -388,6 +391,24 @@ func (s *Server) runExecAs(ch ssh.Channel, username, command string) {
 
 	sendExitStatus(ch, exitCode)
 	_ = ch.CloseWrite()
+}
+
+// runWithStdin runs cmd with stdin as its input and returns once cmd exits.
+// With cmd.Stdin set, cmd.Wait would also wait for stdin to end, but clients
+// such as scp keep it open until they are told that the command has exited.
+func runWithStdin(cmd *exec.Cmd, stdin io.Reader) error {
+	w, err := cmd.StdinPipe()
+	if err != nil {
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() {
+		_, _ = io.Copy(w, stdin)
+		_ = w.Close()
+	}()
+	return cmd.Wait()
 }
 
 // sendExitStatus sends an SSH exit-status request on ch.
@@ -458,8 +479,8 @@ func makePublicKeyCallback(store *CredentialStore) func(ssh.ConnMetadata, ssh.Pu
 }
 
 // makePasswordCallback returns a PasswordCallback that validates the supplied
-// password via the host OS PAM stack.  On non-Linux platforms this always
-// fails (see pam_other.go).
+// password against the host OS. On platforms other than Linux and macOS this
+// always fails (see pam_other.go).
 func makePasswordCallback() func(ssh.ConnMetadata, []byte) (*ssh.Permissions, error) {
 	return func(meta ssh.ConnMetadata, password []byte) (*ssh.Permissions, error) {
 		if err := VerifySystemPassword(meta.User(), string(password)); err != nil {

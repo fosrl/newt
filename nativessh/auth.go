@@ -67,7 +67,7 @@ func SystemUserExists(username string) bool {
 // It tries, in order:
 //  1. Private key — parses privateKeyPEM and checks it against the user's
 //     ~/.ssh/authorized_keys.
-//  2. Password — verifies password via the host OS PAM stack (Linux only).
+//  2. Password — verifies password against the host OS (Linux and macOS).
 //
 // Returns nil on the first method that succeeds, or an error if all fail.
 func Authenticate(username, password, privateKeyPEM string) error {

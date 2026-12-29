@@ -3,14 +3,14 @@
 package nativessh
 
 import (
-	"bufio"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"os/user"
-	"strings"
 	"sync"
+	"syscall"
+	"time"
 
 	"github.com/creack/pty"
 )
@@ -36,40 +36,16 @@ func findShell() string {
 	return "/bin/sh"
 }
 
-// userShell returns the login shell configured for u in /etc/passwd.
-// If the field is empty or the binary does not exist, it falls back to
+// userShell returns the login shell configured for u.
+// If none is configured or the binary does not exist, it falls back to
 // findShell so there is always a usable shell.
 func userShell(u *user.User) string {
-	if shell := passwdShell(u.Username); shell != "" {
+	if shell := loginShell(u.Username); shell != "" {
 		if _, err := exec.LookPath(shell); err == nil {
 			return shell
 		}
 	}
 	return findShell()
-}
-
-// passwdShell reads /etc/passwd and returns the login shell for the named user.
-// Returns "" if the user is not found or the file cannot be read.
-func passwdShell(username string) string {
-	f, err := os.Open("/etc/passwd")
-	if err != nil {
-		return ""
-	}
-	defer f.Close()
-	scanner := bufio.NewScanner(f)
-	for scanner.Scan() {
-		line := scanner.Text()
-		if line == "" || line[0] == '#' {
-			continue
-		}
-		// Fields: username:password:uid:gid:gecos:home:shell
-		fields := strings.SplitN(line, ":", 7)
-		if len(fields) == 7 && fields[0] == username {
-			return fields[6]
-		}
-	}
-	_ = scanner.Err()
-	return ""
 }
 
 // NewPTYSession spawns the best available shell in a PTY.
@@ -136,9 +112,20 @@ func (p *PTYSession) ExitCode() int {
 	return p.exitCode
 }
 
-// Close closes the PTY and waits for the child process to exit.
+// closeTimeout is how long Close waits for the shell to exit after hanging up
+// before killing it.
+const closeTimeout = 5 * time.Second
+
+// Close closes the PTY, hangs up the shell and waits for it to exit.
+//
+// The explicit SIGHUP matters on macOS. The PTY master there is a blocking
+// descriptor, so a pending Read keeps it open after Close and the kernel
+// never hangs up the shell by itself.
 func (p *PTYSession) Close() error {
 	err := p.ptmx.Close()
+	_ = p.cmd.Process.Signal(syscall.SIGHUP) // no-op once the shell has exited
+	killer := time.AfterFunc(closeTimeout, func() { _ = p.cmd.Process.Kill() })
+	defer killer.Stop()
 	p.wait()
 	return err
 }

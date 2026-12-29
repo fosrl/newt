@@ -46,6 +46,8 @@ func NewPTYSessionAs(username string) (*PTYSession, error) {
 		}
 	}
 
+	groups = limitGroups(uint32(gid), groups)
+
 	shell := userShell(u)
 
 	homeDir := userWorkDir(u.HomeDir, uint32(uid), uint32(gid), groups)

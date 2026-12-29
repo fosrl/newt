@@ -16,8 +16,8 @@ const (
 )
 
 func (n *Newt) startAuthDaemon(ctx context.Context) error {
-	if runtime.GOOS != "linux" {
-		return fmt.Errorf("auth-daemon is only supported on Linux, not %s", runtime.GOOS)
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		return fmt.Errorf("auth-daemon is only supported on Linux and macOS, not %s", runtime.GOOS)
 	}
 	if os.Geteuid() != 0 {
 		return fmt.Errorf("auth-daemon must be run as root (use sudo)")
