@@ -419,6 +419,7 @@ func (em *EventMonitor) Start() error {
 							Filters: eventFilters,
 						})
 						eventCh, errCh = eventsResult.Messages, eventsResult.Err
+						continue
 					}
 				}
 				return
