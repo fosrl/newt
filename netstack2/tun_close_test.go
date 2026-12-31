@@ -6,8 +6,6 @@ import (
 	"os"
 	"testing"
 	"time"
-
-	"gvisor.dev/gvisor/pkg/buffer"
 )
 
 // After Close, packets the stack emits must be dropped rather than blocking
@@ -44,7 +42,7 @@ func TestNetTunCloseUnblocksSendersAndReaders(t *testing.T) {
 
 	sent := make(chan struct{})
 	go func() {
-		tn.sendIncoming(buffer.NewViewWithData([]byte{0x45}))
+		tn.outbound.pushTCP(outboundPacket{raw: []byte{0x45}})
 		tn.proxyHandler.QueueICMPReply([]byte{0x45})
 		close(sent)
 	}()

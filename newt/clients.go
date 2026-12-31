@@ -35,7 +35,9 @@ func (n *Newt) setupClients() {
 	var err error
 	n.wgService, err = wgnetstack.NewWireGuardService(
 		n.config.InterfaceName,
-		n.config.Port,
+		n.dev,
+		n.socket,
+		n.privateKey,
 		n.config.MTU,
 		host,
 		n.config.ID,
@@ -52,6 +54,7 @@ func (n *Newt) setupClients() {
 	n.wgService.SetCredentialStore(n.sshCredStore)
 	n.wgService.SetEnableTCPRACK(n.config.EnableTCPRACK)
 	n.wgService.SetSessionLogger(n.sshSessionLog)
+	n.wgService.SetTCPRelay(!n.config.DisableTCPRelay)
 	if !n.config.DisablePortMapping {
 		n.wgService.StartPortMapping()
 	}
@@ -117,5 +120,11 @@ func (n *Newt) clientsStartDirectRelay(tunnelIP string) {
 		if err := n.wgService.StartDirectUDPRelay(tunnelIP); err != nil {
 			logger.Error("Failed to start direct UDP relay: %v", err)
 		}
+	}
+}
+
+func (n *Newt) clientsStopDirectRelay() {
+	if n.wgService != nil {
+		n.wgService.StopDirectUDPRelay()
 	}
 }

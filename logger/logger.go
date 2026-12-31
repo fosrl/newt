@@ -77,6 +77,10 @@ func (l *Logger) log(level LogLevel, format string, args ...interface{}) {
 	l.writer.Write(level, time.Now(), message)
 }
 
+// Enabled reports whether messages of this level are logged. For callers where
+// even building the arguments costs too much.
+func (l *Logger) Enabled(level LogLevel) bool { return level >= l.level }
+
 // Debug logs debug level messages
 func (l *Logger) Debug(format string, args ...interface{}) {
 	l.log(DEBUG, format, args...)
@@ -104,6 +108,10 @@ func (l *Logger) Fatal(format string, args ...interface{}) {
 }
 
 // Global helper functions
+
+// Enabled reports whether the default logger logs messages of this level.
+func Enabled(level LogLevel) bool { return GetLogger().Enabled(level) }
+
 func Debug(format string, args ...interface{}) {
 	GetLogger().Debug(format, args...)
 }

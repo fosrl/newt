@@ -11,8 +11,8 @@ func clearNewtEnv(t *testing.T) {
 	for _, k := range []string{
 		"PANGOLIN_ENDPOINT", "NEWT_ID", "NEWT_SECRET", "DNS", "LOG_LEVEL",
 		"MTU", "CONFIG_FILE", "NEWT_PROVISIONING_KEY", "NEWT_NAME",
-		"DISABLE_SSH", "DISABLE_PORT_MAPPING", "DISABLE_CLIENTS", "SITE_ID", "SITE_SECRET",
-		"ENABLE_TCP_RACK",
+		"DISABLE_SSH", "DISABLE_PORT_MAPPING", "DISABLE_TCP_RELAY", "DISABLE_CLIENTS", "SITE_ID", "SITE_SECRET",
+		"ENABLE_TCP_RACK", "INTERFACE", "USE_NATIVE_INTERFACE", "USE_NATIVE_MAIN_INTERFACE", "INTERFACE_MAIN",
 	} {
 		t.Setenv(k, "")
 	}
@@ -134,6 +134,28 @@ func TestLoadNewtConfig_CLIOverridesEnv(t *testing.T) {
 
 	if cfg.DNS != "4.2.2.2" {
 		t.Errorf("expected cli to override env dns, got %q", cfg.DNS)
+	}
+}
+
+func TestLoadNewtConfig_NativeCoversMainTunnel(t *testing.T) {
+	for _, tt := range []struct {
+		args          []string
+		clients, main bool
+		mainName      string
+	}{
+		{nil, false, false, "pangolin"},
+		{[]string{"--native"}, true, true, "pangolin"},
+		{[]string{"--native", "--interface", "wg7", "--interface-main", "wg8"}, true, true, "wg7"},
+		{[]string{"--native-main", "--interface-main", "wg8"}, false, true, "wg8"},
+	} {
+		clearNewtEnv(t)
+		cfg, err := Load(Options{Args: append([]string{"--config-file", filepath.Join(t.TempDir(), "config.json")}, tt.args...)})
+		if err != nil {
+			t.Fatalf("%v: %v", tt.args, err)
+		}
+		if cfg.UseNativeInterface != tt.clients || cfg.UseNativeMainInterface != tt.main || cfg.NativeMainInterfaceName != tt.mainName {
+			t.Errorf("%v: clients native %v, main native %v on %q", tt.args, cfg.UseNativeInterface, cfg.UseNativeMainInterface, cfg.NativeMainInterfaceName)
+		}
 	}
 }
 

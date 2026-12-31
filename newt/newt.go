@@ -5,10 +5,13 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"io"
+	"net/netip"
 	"sync/atomic"
 	"time"
 
 	"github.com/fosrl/newt/authdaemon"
+	"github.com/fosrl/newt/bind"
 	"github.com/fosrl/newt/browsergateway"
 	wgclients "github.com/fosrl/newt/clients"
 	"github.com/fosrl/newt/docker"
@@ -21,8 +24,7 @@ import (
 	"github.com/fosrl/newt/proxy"
 	"github.com/fosrl/newt/util"
 	"github.com/fosrl/newt/websocket"
-	"golang.zx2c4.com/wireguard/device"
-	wtun "golang.zx2c4.com/wireguard/tun"
+	"github.com/fosrl/newt/wgdevice"
 	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 )
 
@@ -40,9 +42,19 @@ type Newt struct {
 	tlsOpt      websocket.ClientOption
 
 	// WireGuard tunnel state
-	tun  wtun.Device
 	tnet *netstack2.Net
-	dev  *device.Device
+	// dev is the WireGuard device for the exit node and the clients, and
+	// socket what it sends and receives on. Both last as long as the Newt.
+	dev      *wgdevice.Device
+	socket   *bind.SharedBind
+	mainUAPI io.Closer // control socket of the native main interface
+	// sharedUAPI is the one of the interface for both tunnels (--native)
+	sharedUAPI io.Closer
+	// nativeAddress is what setNativeAddress put on that interface
+	nativeAddress string
+	// udpBlockedServer is the exit node the last tunnel used TCP for, so that
+	// the next one doesn't have to find out again. Invalid if it used UDP.
+	udpBlockedServer netip.Addr
 
 	// Proxy / networking
 	pm                  *proxy.ProxyManager
@@ -196,6 +208,9 @@ func (n *Newt) GetTLSClientOpt() websocket.ClientOption {
 // Start sets up all WebSocket handlers, connects to the server, and blocks
 // until ctx is cancelled.
 func (n *Newt) Start(ctx context.Context) {
+	if err := n.openDevice(); err != nil {
+		logger.Fatal("Failed to set up WireGuard: %v", err)
+	}
 	if !n.config.DisableClients {
 		n.setupClients()
 	}
@@ -292,9 +307,7 @@ func (n *Newt) Start(ctx context.Context) {
 		n.healthMonitor.Stop()
 	}
 
-	if n.dev != nil {
-		n.dev.Close()
-	}
+	n.closeDevice()
 
 	if n.pm != nil {
 		n.pm.Stop()
@@ -313,6 +326,7 @@ func (n *Newt) Start(ctx context.Context) {
 func (n *Newt) Close() {
 	n.closeWgTunnel()
 	n.closeClients()
+	n.closeDevice()
 	n.closeSSHSessionLog()
 	if n.healthMonitor != nil {
 		n.healthMonitor.Stop()

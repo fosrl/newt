@@ -47,11 +47,17 @@ func buildICMPEchoRequest(t *testing.T, src, dst netip.Addr) []byte {
 	return pkt
 }
 
-// noopNotification is a no-op channel.Notification for tests that don't
-// care about read-availability notifications.
-type noopNotification struct{}
-
-func (noopNotification) WriteNotify() {}
+// readOutgoing returns the next packet the handler sends to the tunnel, as
+// netTun.Read would, or nil if there is none.
+func readOutgoing(ph *ProxyHandler) []byte {
+	p, ok := ph.outbound.next(false)
+	if !ok {
+		return nil
+	}
+	bufs, sizes := [][]byte{make([]byte, 1500)}, []int{0}
+	(&netTun{proxyHandler: ph}).readPacket(p, bufs, sizes, 0, 0)
+	return bufs[0][:sizes[0]]
+}
 
 // captureLogOutput redirects the package logger to a pipe for the duration
 // of fn, and returns everything written to it. Needed here because
@@ -101,7 +107,7 @@ func TestICMPHandleIncomingPacket_DNATWithoutMirroredDirectRule(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewProxyHandler: %v", err)
 	}
-	if err := ph.Initialize(noopNotification{}); err != nil {
+	if err := ph.Initialize(); err != nil {
 		t.Fatalf("Initialize: %v", err)
 	}
 	defer ph.Close()
@@ -163,7 +169,7 @@ func TestICMPHandleIncomingPacket_DNATHandlerSeesOriginalDestination(t *testing.
 	if err != nil {
 		t.Fatalf("NewProxyHandler: %v", err)
 	}
-	if err := ph.Initialize(noopNotification{}); err != nil {
+	if err := ph.Initialize(); err != nil {
 		t.Fatalf("Initialize: %v", err)
 	}
 	defer ph.Close()
@@ -237,7 +243,7 @@ func TestICMPEchoReply_DNATSourceIsOriginalDestination(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewProxyHandler: %v", err)
 	}
-	if err := ph.Initialize(noopNotification{}); err != nil {
+	if err := ph.Initialize(); err != nil {
 		t.Fatalf("Initialize: %v", err)
 	}
 	defer ph.Close()
@@ -257,12 +263,12 @@ func TestICMPEchoReply_DNATSourceIsOriginalDestination(t *testing.T) {
 
 	deadline := time.Now().Add(8 * time.Second)
 	for time.Now().Before(deadline) {
-		view := ph.ReadOutgoingPacket()
-		if view == nil {
+		pkt := readOutgoing(ph)
+		if pkt == nil {
 			time.Sleep(20 * time.Millisecond)
 			continue
 		}
-		reply := view.AsSlice()
+		reply := pkt
 		if len(reply) < header.IPv4MinimumSize+header.ICMPv4MinimumSize {
 			continue
 		}

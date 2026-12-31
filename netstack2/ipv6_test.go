@@ -1,6 +1,7 @@
 package netstack2
 
 import (
+	"bytes"
 	"net/netip"
 	"testing"
 	"time"
@@ -144,9 +145,9 @@ func TestRewritePacketAddressKeepsChecksumsValid(t *testing.T) {
 				t.Fatal("test packet has an invalid checksum")
 			}
 
-			out := rewritePacketAddress(pkt, tc.new, false)
+			out := rewritten(t, pkt, tc.new, false)
 			if out == nil {
-				t.Fatal("rewritePacketAddress returned nil")
+				t.Fatal("rewriting failed")
 			}
 			ip, _ := parseIPPacket(out)
 			if ip.dst != tc.new {
@@ -159,7 +160,7 @@ func TestRewritePacketAddressKeepsChecksumsValid(t *testing.T) {
 				t.Error("IPv4 header checksum invalid after rewrite")
 			}
 
-			back := rewritePacketAddress(out, tc.src, true)
+			back := rewritten(t, out, tc.src, true)
 			if ip, _ := parseIPPacket(back); ip.src != tc.src {
 				t.Errorf("source = %s, want %s", ip.src, tc.src)
 			}
@@ -170,7 +171,7 @@ func TestRewritePacketAddressKeepsChecksumsValid(t *testing.T) {
 	}
 
 	pkt := buildTCPSyn(t, netip.MustParseAddr("10.0.0.5"), netip.MustParseAddr("10.20.0.1"), 4000, 80, false)
-	if rewritePacketAddress(pkt, netip.MustParseAddr("2001:db8::1"), false) != nil {
+	if ip, _ := parseIPPacket(pkt); rewritePacketAddress(pkt, ip, netip.MustParseAddr("2001:db8::1"), false) {
 		t.Error("rewriting an IPv4 packet to an IPv6 address should fail")
 	}
 }
@@ -181,7 +182,7 @@ func newTestProxyHandler(t *testing.T) *ProxyHandler {
 	if err != nil {
 		t.Fatalf("NewProxyHandler: %v", err)
 	}
-	if err := ph.Initialize(noopNotification{}); err != nil {
+	if err := ph.Initialize(); err != nil {
 		t.Fatalf("Initialize: %v", err)
 	}
 	t.Cleanup(func() { ph.Close() })
@@ -363,12 +364,11 @@ func TestProxyStackAnswersIPv6SynThroughDNAT(t *testing.T) {
 
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		view := ph.ReadOutgoingPacket()
-		if view == nil {
+		pkt := readOutgoing(ph)
+		if pkt == nil {
 			time.Sleep(10 * time.Millisecond)
 			continue
 		}
-		pkt := view.AsSlice()
 		ip, ok := parseIPPacket(pkt)
 		if !ok || ip.version != 6 || ip.protocol != header.TCPProtocolNumber {
 			continue
@@ -389,4 +389,18 @@ func TestProxyStackAnswersIPv6SynThroughDNAT(t *testing.T) {
 		return
 	}
 	t.Fatal("no SYN-ACK came out of the proxy stack")
+}
+
+// rewritten returns a copy of pkt with its source or destination replaced.
+func rewritten(t *testing.T, pkt []byte, addr netip.Addr, source bool) []byte {
+	t.Helper()
+	ip, ok := parseIPPacket(pkt)
+	if !ok {
+		t.Fatal("invalid packet")
+	}
+	out := bytes.Clone(pkt)
+	if !rewritePacketAddress(out, ip, addr, source) {
+		return nil
+	}
+	return out
 }

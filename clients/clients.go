@@ -8,25 +8,22 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
-	"os"
-	"runtime"
-	"strconv"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/fosrl/newt/bind"
-	newtDevice "github.com/fosrl/newt/device"
 	"github.com/fosrl/newt/holepunch"
 	"github.com/fosrl/newt/logger"
 	"github.com/fosrl/newt/nativessh"
 	"github.com/fosrl/newt/netstack2"
 	"github.com/fosrl/newt/network"
-	"github.com/fosrl/newt/util"
+	"github.com/fosrl/newt/tcprelay"
 	"github.com/fosrl/newt/websocket"
+	"github.com/fosrl/newt/wgdevice"
 	"github.com/fosrl/newt/wgtester"
-	"golang.zx2c4.com/wireguard/device"
 	"golang.zx2c4.com/wireguard/tun"
 	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 
@@ -121,7 +118,7 @@ type WireGuardService struct {
 	// Netstack fields
 	tun    tun.Device
 	tnet   *netstack2.Net
-	device *device.Device
+	device *wgdevice.Device
 	dns    []netip.Addr
 	// Callback for when netstack is ready
 	onNetstackReady func(*netstack2.Net)
@@ -133,11 +130,14 @@ type WireGuardService struct {
 	enableTCPRACK bool
 	// Proxy manager for tunnel
 	TunnelIP string
-	// Shared bind and holepunch manager
-	sharedBind         *bind.SharedBind
-	holePunchManager   *holepunch.Manager
-	peerPuncher        *holepunch.PeerPuncher
+	// The device's socket, which hole punches are sent from too
+	sharedBind       *bind.SharedBind
+	holePunchManager *holepunch.Manager
+	peerPuncher      *holepunch.PeerPuncher
+	// useNativeInterface is set when the device has a real interface instead of
+	// a netstack. interfaceName is its name.
 	useNativeInterface bool
+	nativeAddresses    []string // what this service put on it
 	// SSH server running on the clients' netstack
 	sshServer     *sshServerHandle
 	credStore     *nativessh.CredentialStore
@@ -165,43 +165,9 @@ func generateChainId() string {
 	return hex.EncodeToString(b)
 }
 
-func NewWireGuardService(interfaceName string, port uint16, mtu int, host string, newtId string, wsClient *websocket.Client, dns string, useNativeInterface bool, localEndpointInterfaces []string, extraLocalEndpoints []string) (*WireGuardService, error) {
-	key, err := wgtypes.GeneratePrivateKey()
-	if err != nil {
-		return nil, fmt.Errorf("failed to generate private key: %v", err)
-	}
-
-	if port == 0 {
-		// Find an available port
-		portRandom, err := util.FindAvailableUDPPort(49152, 65535)
-		if err != nil {
-			return nil, fmt.Errorf("error finding available port: %v", err)
-		}
-		port = uint16(portRandom)
-	}
-
-	// Create shared UDP socket for both holepunch and WireGuard
-	localAddr := &net.UDPAddr{
-		Port: int(port),
-		IP:   net.IPv4zero,
-	}
-
-	udpConn, err := net.ListenUDP("udp", localAddr)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create UDP socket: %v", err)
-	}
-
-	sharedBind, err := bind.New(udpConn)
-	if err != nil {
-		udpConn.Close()
-		return nil, fmt.Errorf("failed to create shared bind: %v", err)
-	}
-
-	// Add a reference for the hole punch manager (creator already has one reference for WireGuard)
-	sharedBind.AddRef()
-
-	logger.Debug("Created shared UDP socket on port %d (refcount: %d)", port, sharedBind.GetRefCount())
-
+// NewWireGuardService sets up the clients' tunnels on dev, whose socket is shared
+// and whose key is key. The caller closes dev after the service.
+func NewWireGuardService(interfaceName string, dev *wgdevice.Device, shared *bind.SharedBind, key wgtypes.Key, mtu int, host string, newtId string, wsClient *websocket.Client, dns string, useNativeInterface bool, localEndpointInterfaces []string, extraLocalEndpoints []string) (*WireGuardService, error) {
 	// Parse DNS addresses
 	dnsAddrs := []netip.Addr{netip.MustParseAddr(dns)}
 
@@ -215,15 +181,16 @@ func NewWireGuardService(interfaceName string, port uint16, mtu int, host string
 		newtId:                  newtId,
 		host:                    host,
 		lastReadings:            make(map[string]PeerReading),
-		Port:                    port,
+		Port:                    shared.GetPort(),
 		dns:                     dnsAddrs,
-		sharedBind:              sharedBind,
+		sharedBind:              shared,
+		device:                  dev,
 		useNativeInterface:      useNativeInterface,
 	}
 
 	// Create the holepunch manager
-	service.holePunchManager = holepunch.NewManager(sharedBind, newtId, "newt", key.PublicKey().String(), nil)
-	service.peerPuncher = holepunch.NewPeerPuncher(sharedBind)
+	service.holePunchManager = holepunch.NewManager(shared, newtId, "newt", key.PublicKey().String(), nil)
+	service.peerPuncher = holepunch.NewPeerPuncher(shared)
 
 	// Register websocket handlers
 	wsClient.RegisterHandler("newt/wg/receive-config", service.handleConfig)
@@ -239,6 +206,11 @@ func NewWireGuardService(interfaceName string, port uint16, mtu int, host string
 	wsClient.RegisterHandler("newt/wg/client-identities/add", service.handleAddClientIdentities)
 
 	return service, nil
+}
+
+// SetTCPRelay sets whether hole punches go over TCP when the network blocks UDP.
+func (s *WireGuardService) SetTCPRelay(enabled bool) {
+	s.holePunchManager.SetTCPRelay(enabled, tcprelay.Dialer{})
 }
 
 // SetCredentialStore sets the in-memory SSH credential store used by the
@@ -282,21 +254,6 @@ func (s *WireGuardService) Close() {
 		s.stopGetConfig = nil
 	}
 
-	// Stop SSH server before tearing down the netstack
-	if s.sshServer != nil {
-		s.sshServer.stop()
-		s.sshServer = nil
-	}
-
-	// Flush access logs before tearing down the tunnel
-	if s.tnet != nil {
-		if ph := s.tnet.GetProxyHandler(); ph != nil {
-			if al := ph.GetAccessLogger(); al != nil {
-				al.Close()
-			}
-		}
-	}
-
 	// Stop the direct UDP relay first
 	s.StopDirectUDPRelay()
 
@@ -307,34 +264,44 @@ func (s *WireGuardService) Close() {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
-	// Close WireGuard device first - this will call sharedBind.Close() which releases WireGuard's reference
-	if s.device != nil {
-		s.device.Close()
-		s.device = nil
+	if s.device == nil {
+		return
 	}
-
-	// Clear references but don't manually close since device.Close() already did it
-	if s.tnet != nil {
-		s.tnet = nil
+	for _, key := range s.device.Clients() {
+		if err := s.device.RemoveClient(key); err != nil {
+			logger.Debug("Failed to remove client %s: %v", key, err)
+		}
 	}
-	if s.tun != nil {
-		s.tun = nil // Don't call tun.Close() here since device.Close() already closed it
+	s.closeInterfaceLocked()
+	if s.useNativeInterface {
+		_ = s.setNativeAddresses("", "") // the interface is newt's
 	}
+	// The socket and the device stay: the tunnel to the exit node uses them too
+	s.device = nil
+}
 
-	// Release the hole punch reference to the shared bind
-	if s.sharedBind != nil {
-		// Release hole punch reference (WireGuard already released its reference via device.Close())
-		logger.Debug("Releasing shared bind (refcount before release: %d)", s.sharedBind.GetRefCount())
-		s.sharedBind.Release()
-		s.sharedBind = nil
-		logger.Info("Released shared UDP bind")
+// closeInterfaceLocked closes the clients' interface and what runs on it.
+func (s *WireGuardService) closeInterfaceLocked() {
+	// Stop SSH server before tearing down the netstack
+	if s.sshServer != nil {
+		s.sshServer.stop()
+		s.sshServer = nil
 	}
-
 	if s.wgTesterServer != nil {
 		s.wgTesterServer.Stop()
 		s.wgTesterServer = nil
 	}
+	// Flush access logs before tearing down the tunnel
+	if s.tnet != nil {
+		if ph := s.tnet.GetProxyHandler(); ph != nil {
+			if al := ph.GetAccessLogger(); al != nil {
+				al.Close()
+			}
+		}
+	}
+	s.device.SetClientInterface(nil)
+	s.tnet = nil
+	s.tun = nil
 }
 
 func (s *WireGuardService) SetToken(token string) {
@@ -426,10 +393,6 @@ func (s *WireGuardService) StartDirectUDPRelay(tunnelIP string) error {
 	if s.othertnet == nil {
 		return fmt.Errorf("main tunnel netstack (othertnet) not set")
 	}
-	if s.sharedBind == nil {
-		return fmt.Errorf("shared bind not initialized")
-	}
-
 	// Stop any existing relay
 	s.StopDirectUDPRelay()
 
@@ -542,9 +505,7 @@ func (s *WireGuardService) StopDirectUDPRelay() {
 	}
 
 	// Clear the netstack connection from SharedBind so responses don't try to use it
-	if s.sharedBind != nil {
-		s.sharedBind.ClearNetstackConn()
-	}
+	s.sharedBind.ClearNetstackConn()
 
 	// Close the netstack listener
 	s.netstackListenerMu.Lock()
@@ -604,7 +565,6 @@ func (s *WireGuardService) handleConfig(msg websocket.WSMessage) {
 
 	s.config = config
 	s.SetCerts(config.Certs)
-	// Runs once the WireGuard device below is reading the shared socket
 	defer s.watchLocalEndpoints()
 
 	if s.stopGetConfig != nil {
@@ -784,20 +744,9 @@ func (s *WireGuardService) syncPeers(desiredPeers []Peer) error {
 		return fmt.Errorf("WireGuard device is not initialized")
 	}
 
-	// Get current peers from the device
-	currentConfig, err := s.device.IpcGet()
-	if err != nil {
-		return fmt.Errorf("failed to get current device config: %v", err)
-	}
-
-	// Parse current peer public keys
-	lines := strings.Split(currentConfig, "\n")
 	currentPeerKeys := make(map[string]bool)
-	for _, line := range lines {
-		if strings.HasPrefix(line, "public_key=") {
-			pubKey := strings.TrimPrefix(line, "public_key=")
-			currentPeerKeys[pubKey] = true
-		}
+	for _, key := range s.device.Clients() {
+		currentPeerKeys[key] = true
 	}
 
 	// Build a map of desired peers by their public key (normalized)
@@ -809,16 +758,13 @@ func (s *WireGuardService) syncPeers(desiredPeers []Peer) error {
 			logger.Warn("Invalid public key in desired peers: %s", peer.PublicKey)
 			continue
 		}
-		normalizedKey := hex.EncodeToString(pubKey[:])
-		desiredPeerMap[normalizedKey] = peer
+		desiredPeerMap[pubKey.String()] = peer
 	}
 
 	// Remove peers that are not in the desired list
 	for currentKey := range currentPeerKeys {
 		if _, exists := desiredPeerMap[currentKey]; !exists {
-			// Parse the key back to get the original format for removal
-			removeConfig := fmt.Sprintf("public_key=%s\nremove=true", currentKey)
-			if err := s.device.IpcSet(removeConfig); err != nil {
+			if err := s.device.RemoveClient(currentKey); err != nil {
 				logger.Warn("Failed to remove peer %s during sync: %v", currentKey, err)
 			} else {
 				logger.Info("Removed peer %s during sync", currentKey)
@@ -921,91 +867,19 @@ func (s *WireGuardService) ensureWireguardInterface(wgconfig WgConfig) error {
 		}
 	}
 
+	if s.device == nil {
+		s.mu.Unlock()
+		return fmt.Errorf("the service is closed")
+	}
+	// There is one already when the server sends the configuration again
+	s.closeInterfaceLocked()
+
 	if s.useNativeInterface {
-		// Create native TUN device
-		var interfaceName = s.interfaceName
-		if runtime.GOOS == "darwin" {
-			interfaceName, err = network.FindUnusedUTUN()
-			if err != nil {
-				s.mu.Unlock()
-				return fmt.Errorf("failed to find unused utun: %v", err)
-			}
-		}
-
-		s.tun, err = tun.CreateTUN(interfaceName, s.mtu)
-		if err != nil {
-			s.mu.Unlock()
-			return fmt.Errorf("failed to create native TUN device: %v", err)
-		}
-
-		// Get the real interface name (may differ on some platforms)
-		if realName, err := s.tun.Name(); err == nil {
-			interfaceName = realName
-		}
-
+		// newt has put the interface on the device already
 		s.TunnelIP = tunnelIP.String()
-		// s.tnet is nil for native interface - proxy features not available
-		s.tnet = nil
-
-		// Create WireGuard device using the shared bind
-		s.device = device.NewDevice(s.tun, s.sharedBind, device.NewLogger(
-			device.LogLevelSilent,
-			"client-wireguard: ",
-		))
-
-		fileUAPI, err := func() (*os.File, error) {
-			return newtDevice.UapiOpen(interfaceName)
-		}()
-		if err != nil {
-			logger.Error("UAPI listen error: %v", err)
-		}
-
-		uapiListener, err := newtDevice.UapiListen(interfaceName, fileUAPI)
-		if err != nil {
-			logger.Error("Failed to listen on uapi socket: %v", err)
-			os.Exit(1)
-		}
-
-		go func() {
-			for {
-				conn, err := uapiListener.Accept()
-				if err != nil {
-
-					return
-				}
-				go s.device.IpcHandle(conn)
-			}
-		}()
-		logger.Info("UAPI listener started")
-
-		// Configure WireGuard with private key
-		config := fmt.Sprintf("private_key=%s", hex.EncodeToString(s.key[:]))
-
-		err = s.device.IpcSet(config)
-		if err != nil {
-			s.mu.Unlock()
-			return fmt.Errorf("failed to configure WireGuard device: %v", err)
-		}
-
-		// Bring up the device
-		err = s.device.Up()
-		if err != nil {
-			s.mu.Unlock()
-			return fmt.Errorf("failed to bring up WireGuard device: %v", err)
-		}
-
-		// Configure the network interface with IP address
-		if err := network.ConfigureInterface(interfaceName, interfaceAddress, s.mtu); err != nil {
+		if err := s.setNativeAddresses(interfaceAddress, interfaceAddressV6); err != nil {
 			s.mu.Unlock()
 			return fmt.Errorf("failed to configure interface: %v", err)
-		}
-		// Clients reach IPv6 resources through the host's own IPv6
-		// forwarding, which needs the route to their tunnel addresses that
-		// this address's prefix provides.
-		if interfaceAddressV6 != "" {
-			if err := network.AddSecondaryAddress(interfaceName, interfaceAddressV6); err != nil {
-				logger.Warn("Failed to add IPv6 address %s to %s, clients will not reach IPv6 resources: %v", interfaceAddressV6, interfaceName, err)
-			}
 		}
 
 		s.wgTesterServer = wgtester.NewServer("0.0.0.0", s.Port, s.newtId) // TODO: maybe make this the same ip of the wg server?
@@ -1014,7 +888,7 @@ func (s *WireGuardService) ensureWireguardInterface(wgconfig WgConfig) error {
 			logger.Error("Failed to start WireGuard tester server: %v", err)
 		}
 
-		logger.Info("WireGuard native device created and configured on %s", interfaceName)
+		logger.Info("Clients use the native interface %s", s.interfaceName)
 
 		s.mu.Unlock()
 		return nil
@@ -1057,27 +931,7 @@ func (s *WireGuardService) ensureWireguardInterface(wgconfig WgConfig) error {
 		})
 	})
 
-	// Create WireGuard device using the shared bind
-	s.device = device.NewDevice(s.tun, s.sharedBind, device.NewLogger(
-		device.LogLevelSilent, // Use silent logging by default - could be made configurable
-		"wireguard: ",
-	))
-
-	// Configure WireGuard with private key
-	config := fmt.Sprintf("private_key=%s", hex.EncodeToString(s.key[:]))
-
-	err = s.device.IpcSet(config)
-	if err != nil {
-		s.mu.Unlock()
-		return fmt.Errorf("failed to configure WireGuard device: %v", err)
-	}
-
-	// Bring up the device
-	err = s.device.Up()
-	if err != nil {
-		s.mu.Unlock()
-		return fmt.Errorf("failed to bring up WireGuard device: %v", err)
-	}
+	s.device.SetClientInterface(s.tun)
 
 	logger.Debug("WireGuard netstack device created and configured")
 
@@ -1112,35 +966,46 @@ func (s *WireGuardService) ensureWireguardInterface(wgconfig WgConfig) error {
 	return nil
 }
 
-func (s *WireGuardService) ensureWireguardPeers(peers []Peer) error {
-	// For netstack, we need to manage peers differently
-	// We'll configure peers directly on the device using IPC
+// setNativeAddresses puts the site's addresses on the clients' tunnel on the native
+// interface, and takes away the ones it had before. Empty ones are left out.
+func (s *WireGuardService) setNativeAddresses(ipv4, ipv6 string) error {
+	wanted := []string{ipv4, ipv6}
+	s.nativeAddresses = slices.DeleteFunc(s.nativeAddresses, func(old string) bool {
+		if slices.Contains(wanted, old) {
+			return false
+		}
+		if err := network.RemoveSecondaryAddress(s.interfaceName, old); err != nil {
+			logger.Warn("Failed to remove address %s from %s: %v", old, s.interfaceName, err)
+		}
+		return true
+	})
+	if ipv4 != "" && !slices.Contains(s.nativeAddresses, ipv4) {
+		if err := network.ConfigureInterface(s.interfaceName, ipv4, s.mtu); err != nil {
+			return err
+		}
+		s.nativeAddresses = append(s.nativeAddresses, ipv4)
+	}
+	// Clients reach IPv6 resources through the host's own IPv6 forwarding, which
+	// needs the route to their tunnel addresses that this address's prefix provides.
+	if ipv6 != "" && !slices.Contains(s.nativeAddresses, ipv6) {
+		if err := network.AddSecondaryAddress(s.interfaceName, ipv6); err != nil {
+			logger.Warn("Failed to add IPv6 address %s to %s, clients will not reach IPv6 resources: %v", ipv6, s.interfaceName, err)
+		} else {
+			s.nativeAddresses = append(s.nativeAddresses, ipv6)
+		}
+	}
+	return nil
+}
 
+func (s *WireGuardService) ensureWireguardPeers(peers []Peer) error {
 	// Check if device is initialized
 	if s.device == nil {
 		return fmt.Errorf("WireGuard device is not initialized")
 	}
 
-	// First, clear all existing peers by getting current config and removing them
-	currentConfig, err := s.device.IpcGet()
-	if err != nil {
-		return fmt.Errorf("failed to get current device config: %v", err)
-	}
-
-	// Parse current peers and remove them
-	lines := strings.Split(currentConfig, "\n")
-	var currentPeerKeys []string
-	for _, line := range lines {
-		if strings.HasPrefix(line, "public_key=") {
-			pubKey := strings.TrimPrefix(line, "public_key=")
-			currentPeerKeys = append(currentPeerKeys, pubKey)
-		}
-	}
-
-	// Remove existing peers
-	for _, pubKey := range currentPeerKeys {
-		removeConfig := fmt.Sprintf("public_key=%s\nremove=true", pubKey)
-		if err := s.device.IpcSet(removeConfig); err != nil {
+	// First, clear all existing peers
+	for _, pubKey := range s.device.Clients() {
+		if err := s.device.RemoveClient(pubKey); err != nil {
 			logger.Warn("Failed to remove peer %s: %v", pubKey, err)
 		}
 	}
@@ -1216,30 +1081,7 @@ func (s *WireGuardService) ensureTargets(targets []Target) error {
 }
 
 func (s *WireGuardService) addPeerToDevice(peer Peer) error {
-	// parse the key first
-	pubKey, err := wgtypes.ParseKey(peer.PublicKey)
-	if err != nil {
-		return fmt.Errorf("failed to parse public key: %v", err)
-	}
-
-	// Build IPC configuration string for the peer
-	config := fmt.Sprintf("public_key=%s", hex.EncodeToString(pubKey[:]))
-
-	// Add allowed IPs
-	for _, allowedIP := range peer.AllowedIPs {
-		config += fmt.Sprintf("\nallowed_ip=%s", allowedIP)
-	}
-
-	// Add endpoint if specified
-	if peer.Endpoint != "" {
-		config += fmt.Sprintf("\nendpoint=%s", peer.Endpoint)
-	}
-
-	// Add persistent keepalive
-	config += "\npersistent_keepalive_interval=25"
-
-	// Apply the configuration
-	if err := s.device.IpcSet(config); err != nil {
+	if err := s.device.AddClient(peer.PublicKey, peer.AllowedIPs, peer.Endpoint); err != nil {
 		return fmt.Errorf("failed to configure peer: %v", err)
 	}
 
@@ -1307,17 +1149,7 @@ func (s *WireGuardService) handleRemovePeer(msg websocket.WSMessage) {
 }
 
 func (s *WireGuardService) removePeer(publicKey string) error {
-
-	// Parse the public key
-	pubKey, err := wgtypes.ParseKey(publicKey)
-	if err != nil {
-		return fmt.Errorf("failed to parse public key: %v", err)
-	}
-
-	// Build IPC configuration string to remove the peer
-	config := fmt.Sprintf("public_key=%s\nremove=true", hex.EncodeToString(pubKey[:]))
-
-	if err := s.device.IpcSet(config); err != nil {
+	if err := s.device.RemoveClient(publicKey); err != nil {
 		return fmt.Errorf("failed to remove peer: %v", err)
 	}
 
@@ -1348,54 +1180,27 @@ func (s *WireGuardService) handleUpdatePeer(msg websocket.WSMessage) {
 
 	s.holePunchManager.TriggerHolePunch()
 
-	// Parse the public key
-	pubKey, err := wgtypes.ParseKey(request.PublicKey)
-	if err != nil {
-		logger.Info("Failed to parse public key: %v", err)
-		return
-	}
-
 	if s.device == nil {
 		logger.Info("WireGuard device is not initialized")
 		return
 	}
 
-	// Build IPC configuration string to update the peer
-	config := fmt.Sprintf("public_key=%s\nupdate_only=true", hex.EncodeToString(pubKey[:]))
-
-	// Handle AllowedIPs update
+	var allowedIPs []string // nil keeps the current ones
 	if len(request.AllowedIPs) > 0 {
-		config += "\nreplace_allowed_ips=true"
-		for _, allowedIP := range request.AllowedIPs {
-			config += fmt.Sprintf("\nallowed_ip=%s", allowedIP)
-		}
+		allowedIPs = request.AllowedIPs
 		logger.Info("Updating AllowedIPs for peer %s", request.PublicKey)
 	}
 
-	// Handle Endpoint field special case
-	endpointSpecified := false
-	for key := range msg.Data.(map[string]interface{}) {
-		if key == "endpoint" {
-			endpointSpecified = true
-			break
+	// An empty endpoint removes the current one, a missing one keeps it
+	var endpoint *string
+	if fields, ok := msg.Data.(map[string]interface{}); ok {
+		if _, ok := fields["endpoint"]; ok {
+			endpoint = &request.Endpoint
+			logger.Info("Updating Endpoint for peer %s to %q", request.PublicKey, request.Endpoint)
 		}
 	}
 
-	if endpointSpecified {
-		if request.Endpoint != "" {
-			config += fmt.Sprintf("\nendpoint=%s", request.Endpoint)
-			logger.Info("Updating Endpoint for peer %s to %s", request.PublicKey, request.Endpoint)
-		} else {
-			config += "\nendpoint=0.0.0.0:0" // Remove endpoint
-			logger.Info("Removing Endpoint for peer %s", request.PublicKey)
-		}
-	}
-
-	// Always set persistent keepalive
-	config += "\npersistent_keepalive_interval=25"
-
-	// Apply the configuration update
-	if err := s.device.IpcSet(config); err != nil {
+	if err := s.device.UpdateClient(request.PublicKey, allowedIPs, endpoint); err != nil {
 		logger.Info("Error updating peer configuration: %v", err)
 		return
 	}
@@ -1449,8 +1254,7 @@ func (s *WireGuardService) calculatePeerBandwidth() ([]PeerBandwidth, error) {
 		return []PeerBandwidth{}, nil
 	}
 
-	// Get device statistics using IPC
-	stats, err := s.device.IpcGet()
+	traffic, err := s.device.ClientTraffic()
 	if err != nil {
 		return nil, fmt.Errorf("failed to get device statistics: %v", err)
 	}
@@ -1461,63 +1265,17 @@ func (s *WireGuardService) calculatePeerBandwidth() ([]PeerBandwidth, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	// Parse the IPC response to extract peer statistics
-	lines := strings.Split(stats, "\n")
-	var currentPubKey string
-	var rxBytes, txBytes int64
-
-	for _, line := range lines {
-		if strings.HasPrefix(line, "public_key=") {
-			// Process previous peer if we have one
-			if currentPubKey != "" {
-				bandwidth := s.processPeerBandwidth(currentPubKey, rxBytes, txBytes, now)
-				if bandwidth != nil {
-					peerBandwidths = append(peerBandwidths, *bandwidth)
-				}
-			}
-			// Start new peer
-			currentPubKey = strings.TrimPrefix(line, "public_key=")
-			rxBytes = 0
-			txBytes = 0
-		} else if strings.HasPrefix(line, "rx_bytes=") {
-			rxBytes, _ = strconv.ParseInt(strings.TrimPrefix(line, "rx_bytes="), 10, 64)
-		} else if strings.HasPrefix(line, "tx_bytes=") {
-			txBytes, _ = strconv.ParseInt(strings.TrimPrefix(line, "tx_bytes="), 10, 64)
-		}
-	}
-
-	// Process the last peer
-	if currentPubKey != "" {
-		bandwidth := s.processPeerBandwidth(currentPubKey, rxBytes, txBytes, now)
-		if bandwidth != nil {
+	for publicKey, t := range traffic {
+		if bandwidth := s.processPeerBandwidth(publicKey, t.Received, t.Sent, now); bandwidth != nil {
 			peerBandwidths = append(peerBandwidths, *bandwidth)
 		}
 	}
 
 	// Clean up old peers
-	devicePeers := make(map[string]bool)
-	lines = strings.Split(stats, "\n")
-	for _, line := range lines {
-		if strings.HasPrefix(line, "public_key=") {
-			pubKey := strings.TrimPrefix(line, "public_key=")
-			devicePeers[pubKey] = true
-		}
-	}
-
 	for publicKey := range s.lastReadings {
-		if !devicePeers[publicKey] {
+		if _, ok := traffic[publicKey]; !ok {
 			delete(s.lastReadings, publicKey)
 		}
-	}
-
-	// parse the public keys and have them as base64 in the opposite order to fixKey
-	for i := range peerBandwidths {
-		b64, err := util.UnfixKey(peerBandwidths[i].PublicKey) // its in the long form but we need base64
-		if err != nil {
-			logger.Warn("Invalid peer public key from WireGuard device: %v", err)
-			continue
-		}
-		peerBandwidths[i].PublicKey = b64
 	}
 
 	return peerBandwidths, nil

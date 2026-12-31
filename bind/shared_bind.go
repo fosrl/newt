@@ -5,6 +5,7 @@ package bind
 import (
 	"bytes"
 	"fmt"
+	"maps"
 	"net"
 	"net/netip"
 	"runtime"
@@ -150,6 +151,10 @@ type SharedBind struct {
 	// Pre-allocated message buffers for batch operations (Linux only)
 	ipv4Msgs []ipv4.Message
 
+	// Segmentation offload, see offload_linux.go
+	txOffload atomic.Bool
+	rxOffload atomic.Bool
+
 	// Shutdown signal for receive goroutines
 	closeChan chan struct{}
 
@@ -158,6 +163,12 @@ type SharedBind struct {
 
 	// Callback for gerbil's replies to a ReflectRequest
 	reflectCallback atomic.Pointer[ReflectCallback]
+
+	// relays holds the destinations reached over something other than the UDP
+	// socket (see SetRelay). Replaced as a whole, so Send can read it without
+	// a lock; nil when there are none.
+	relays   atomic.Pointer[map[netip.AddrPort]PacketSender]
+	relaysMu sync.Mutex // held while replacing relays
 
 	// Rebinding state - used to keep receive goroutines alive during socket transition
 	rebinding     bool       // true when socket is being replaced
@@ -265,6 +276,68 @@ func (b *SharedBind) InjectPacket(data []byte, fromAddr netip.AddrPort) error {
 	}
 }
 
+// PacketSender takes packets for a destination. It must not keep the packet or
+// block.
+type PacketSender interface {
+	SendPacket(packet []byte)
+}
+
+// SetRelay sends everything for addr, WireGuard and hole punches alike, through
+// sender instead of the UDP socket. Used when the network blocks UDP to an exit
+// node. Packets that come back are passed to InjectRelayPacket.
+func (b *SharedBind) SetRelay(addr netip.AddrPort, sender PacketSender) {
+	b.updateRelays(func(relays map[netip.AddrPort]PacketSender) {
+		relays[netip.AddrPortFrom(addr.Addr().Unmap(), addr.Port())] = sender
+	})
+}
+
+// ClearRelay goes back to the UDP socket for every address sent through sender.
+func (b *SharedBind) ClearRelay(sender PacketSender) {
+	b.updateRelays(func(relays map[netip.AddrPort]PacketSender) {
+		maps.DeleteFunc(relays, func(_ netip.AddrPort, s PacketSender) bool { return s == sender })
+	})
+}
+
+func (b *SharedBind) updateRelays(update func(map[netip.AddrPort]PacketSender)) {
+	b.relaysMu.Lock()
+	defer b.relaysMu.Unlock()
+	relays := make(map[netip.AddrPort]PacketSender)
+	if current := b.relays.Load(); current != nil {
+		maps.Copy(relays, *current)
+	}
+	update(relays)
+	if len(relays) == 0 {
+		b.relays.Store(nil)
+		return
+	}
+	b.relays.Store(&relays)
+}
+
+// relayFor returns what to send packets for addr through, or nil for the socket.
+func (b *SharedBind) relayFor(addr netip.AddrPort) PacketSender {
+	relays := b.relays.Load()
+	if relays == nil {
+		return nil
+	}
+	return (*relays)[netip.AddrPortFrom(addr.Addr().Unmap(), addr.Port())]
+}
+
+// InjectRelayPacket hands WireGuard a packet from a relay (see SetRelay) as if it
+// had arrived on the UDP socket from fromAddr.
+func (b *SharedBind) InjectRelayPacket(data []byte, fromAddr netip.AddrPort) {
+	if b.closed.Load() {
+		return
+	}
+	fromAddr = netip.AddrPortFrom(fromAddr.Addr().Unmap(), fromAddr.Port())
+	select {
+	case b.netstackPackets <- injectedPacket{
+		data:     bytes.Clone(data),
+		endpoint: &wgConn.StdNetEndpoint{AddrPort: fromAddr},
+	}:
+	default:
+	}
+}
+
 // AddRef increments the reference count. Call this when sharing
 // the bind with another component.
 func (b *SharedBind) AddRef() {
@@ -325,7 +398,7 @@ func (b *SharedBind) closeConnection() error {
 	b.netstackConn.Store(nil)
 
 	// Clear tracked netstack endpoints
-	b.netstackEndpoints = sync.Map{}
+	b.netstackEndpoints.Clear()
 
 	return err
 }
@@ -336,7 +409,7 @@ func (b *SharedBind) ClearNetstackConn() {
 	b.netstackConn.Store(nil)
 
 	// Clear tracked netstack endpoints
-	b.netstackEndpoints = sync.Map{}
+	b.netstackEndpoints.Clear()
 }
 
 // GetUDPConn returns the underlying UDP connection.
@@ -427,6 +500,7 @@ func (b *SharedBind) Rebind(newConn *net.UDPConn) error {
 
 	// Set up the new connection
 	b.udpConn = newConn
+	b.setOffload(newConn)
 
 	// Update packet connections for the new socket
 	if runtime.GOOS == "linux" || runtime.GOOS == "android" {
@@ -434,11 +508,7 @@ func (b *SharedBind) Rebind(newConn *net.UDPConn) error {
 		b.ipv6PC = ipv6.NewPacketConn(newConn)
 
 		// Re-initialize message buffers for batch operations
-		batchSize := wgConn.IdealBatchSize
-		b.ipv4Msgs = make([]ipv4.Message, batchSize)
-		for i := range b.ipv4Msgs {
-			b.ipv4Msgs[i].OOB = make([]byte, 0)
-		}
+		b.prepareBatches()
 	} else {
 		// For non-Linux platforms, still set up ipv4PC for consistency
 		b.ipv4PC = ipv4.NewPacketConn(newConn)
@@ -494,6 +564,10 @@ func (b *SharedBind) WriteToUDP(data []byte, addr *net.UDPAddr) (int, error) {
 		return conn.WriteToUDP(data, addr)
 	}
 	if ap := addr.AddrPort(); ap.IsValid() {
+		if relay := b.relayFor(ap); relay != nil {
+			relay.SendPacket(data)
+			return len(data), nil
+		}
 		if dst := physicalDest(conn, ap); dst != ap {
 			return conn.WriteToUDP(data, net.UDPAddrFromAddrPort(dst))
 		}
@@ -545,6 +619,7 @@ func (b *SharedBind) Open(uport uint16) ([]wgConn.ReceiveFunc, uint16, error) {
 	if b.udpConn == nil {
 		return nil, 0, net.ErrClosed
 	}
+	b.setOffload(b.udpConn)
 
 	// Set up IPv4 and IPv6 packet connections for advanced features
 	if runtime.GOOS == "linux" || runtime.GOOS == "android" {
@@ -552,11 +627,7 @@ func (b *SharedBind) Open(uport uint16) ([]wgConn.ReceiveFunc, uint16, error) {
 		b.ipv6PC = ipv6.NewPacketConn(b.udpConn)
 
 		// Pre-allocate message buffers for batch operations
-		batchSize := wgConn.IdealBatchSize
-		b.ipv4Msgs = make([]ipv4.Message, batchSize)
-		for i := range b.ipv4Msgs {
-			b.ipv4Msgs[i].OOB = make([]byte, 0)
-		}
+		b.prepareBatches()
 	}
 
 	// Create receive functions - one for socket, one for netstack
@@ -720,54 +791,72 @@ func (b *SharedBind) makeReceiveNetstack() wgConn.ReceiveFunc {
 	}
 }
 
+// setOffload turns on segmentation offload for conn where the kernel has it.
+func (b *SharedBind) setOffload(conn *net.UDPConn) {
+	tx, rx := enableOffload(conn)
+	b.txOffload.Store(tx)
+	b.rxOffload.Store(rx)
+}
+
+// prepareBatches allocates what receiveIPv4Batch reads into.
+func (b *SharedBind) prepareBatches() {
+	b.ipv4Msgs = make([]ipv4.Message, wgConn.IdealBatchSize)
+	for i := range b.ipv4Msgs {
+		b.ipv4Msgs[i].Buffers = make([][]byte, 1)
+		if i >= len(b.ipv4Msgs)-groMessages {
+			b.ipv4Msgs[i].OOB = make([]byte, gsoControlLen)
+		}
+	}
+}
+
 // receiveIPv4Batch uses batch reading for better performance on Linux
 func (b *SharedBind) receiveIPv4Batch(pc *ipv4.PacketConn, bufs [][]byte, sizes []int, eps []wgConn.Endpoint) (int, error) {
-	// Use pre-allocated messages, just update buffer pointers
-	numBufs := len(bufs)
-	if numBufs > len(b.ipv4Msgs) {
-		numBufs = len(b.ipv4Msgs)
+	// Use pre-allocated messages, just update buffer pointers. The last ones have
+	// room for the size of coalesced packets, so take those.
+	msgs := b.ipv4Msgs
+	if len(bufs) < len(msgs) {
+		msgs = msgs[len(msgs)-len(bufs):]
+	}
+	for i := range msgs {
+		msgs[i].Buffers[0] = bufs[i]
 	}
 
-	for i := 0; i < numBufs; i++ {
-		b.ipv4Msgs[i].Buffers = [][]byte{bufs[i]}
+	var numMsgs int
+	var err error
+	if b.rxOffload.Load() {
+		first := max(0, len(msgs)-groMessages)
+		numMsgs, err = pc.ReadBatch(msgs[first:], 0)
+		if err == nil {
+			numMsgs = splitCoalesced(msgs, first, numMsgs)
+		}
+	} else {
+		numMsgs, err = pc.ReadBatch(msgs, 0)
 	}
-
-	numMsgs, err := pc.ReadBatch(b.ipv4Msgs[:numBufs], 0)
 	if err != nil {
 		return 0, err
 	}
 
 	// Process messages and filter out magic packets
 	writeIdx := 0
-	for i := 0; i < numMsgs; i++ {
-		if b.ipv4Msgs[i].N == 0 {
+	var lastAddr net.Addr
+	var lastEp wgConn.Endpoint
+	for i := range msgs[:numMsgs] {
+		size := msgs[i].N
+		udpAddr, ok := msgs[i].Addr.(*net.UDPAddr)
+		if size == 0 || !ok || b.handleMagicPacket(bufs[i][:size], udpAddr) {
 			continue
 		}
 
-		// Check for magic packet
-		if b.ipv4Msgs[i].Addr != nil {
-			if udpAddr, ok := b.ipv4Msgs[i].Addr.(*net.UDPAddr); ok {
-				data := bufs[i][:b.ipv4Msgs[i].N]
-				if b.handleMagicPacket(data, udpAddr) {
-					// Magic packet handled, skip this message
-					continue
-				}
-			}
-		}
-
-		// Not a magic packet, include in output
 		if writeIdx != i {
 			// Need to copy data to the correct position
-			copy(bufs[writeIdx], bufs[i][:b.ipv4Msgs[i].N])
+			copy(bufs[writeIdx], bufs[i][:size])
 		}
-		sizes[writeIdx] = b.ipv4Msgs[i].N
-
-		if b.ipv4Msgs[i].Addr != nil {
-			if udpAddr, ok := b.ipv4Msgs[i].Addr.(*net.UDPAddr); ok {
-				// Unmap IPv4-in-IPv6 (and NAT64) addresses to ensure consistency with parsed endpoints
-				eps[writeIdx] = &wgConn.StdNetEndpoint{AddrPort: peerAddrPort(udpAddr)}
-			}
+		sizes[writeIdx] = size
+		if msgs[i].Addr != lastAddr {
+			// Unmap IPv4-in-IPv6 (and NAT64) addresses to ensure consistency with parsed endpoints
+			lastAddr, lastEp = msgs[i].Addr, &wgConn.StdNetEndpoint{AddrPort: peerAddrPort(udpAddr)}
 		}
+		eps[writeIdx] = lastEp
 		writeIdx++
 	}
 
@@ -931,6 +1020,13 @@ func (b *SharedBind) Send(bufs [][]byte, ep wgConn.Endpoint) error {
 		// Fall through to socket if netstack conn not available
 	}
 
+	if relay := b.relayFor(destAddrPort); relay != nil {
+		for _, buf := range bufs {
+			relay.SendPacket(buf)
+		}
+		return nil
+	}
+
 	// Send through the physical UDP socket (for hole-punched clients)
 	b.mu.RLock()
 	conn := b.udpConn
@@ -940,16 +1036,26 @@ func (b *SharedBind) Send(bufs [][]byte, ep wgConn.Endpoint) error {
 		return net.ErrClosed
 	}
 
-	destAddr := net.UDPAddrFromAddrPort(physicalDest(conn, destAddrPort))
+	dest := physicalDest(conn, destAddrPort)
+	dest = netip.AddrPortFrom(dest.Addr().Unmap(), dest.Port())
+	if len(bufs) > 1 && b.txOffload.Load() {
+		works, err := sendOffloaded(conn, bufs, dest)
+		if !works {
+			logger.Debug("Turning off UDP segmentation offload, the network card doesn't support it")
+			b.txOffload.Store(false)
+		}
+		return err
+	}
+	return sendEach(conn, bufs, dest)
+}
 
-	// Send all buffers to the destination
+// sendEach sends every packet with a system call of its own.
+func sendEach(conn *net.UDPConn, bufs [][]byte, addr netip.AddrPort) error {
 	for _, buf := range bufs {
-		_, err := conn.WriteToUDP(buf, destAddr)
-		if err != nil {
+		if _, err := conn.WriteToUDPAddrPort(buf, addr); err != nil {
 			return err
 		}
 	}
-
 	return nil
 }
 
