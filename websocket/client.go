@@ -454,7 +454,6 @@ func (c *Client) getToken() (string, error) {
 	defer resp.Body.Close()
 
 	body, _ := io.ReadAll(resp.Body)
-	logger.Debug("Token response body: %s", string(body))
 
 	if resp.StatusCode != http.StatusOK {
 		logger.Debug("Failed to get token with status code: %d", resp.StatusCode)
@@ -490,7 +489,7 @@ func (c *Client) getToken() (string, error) {
 
 	c.serverVersion = tokenResp.Data.ServerVersion
 
-	logger.Debug("Received token: %s", tokenResp.Data.Token)
+	logger.Debug("Received token")
 	telemetry.IncConnAttempt(ctx, "auth", "success")
 
 	return tokenResp.Data.Token, nil

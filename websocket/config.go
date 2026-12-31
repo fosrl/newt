@@ -229,7 +229,8 @@ func (c *Client) provisionIfNeeded() error {
 	defer resp.Body.Close()
 
 	body, _ := io.ReadAll(resp.Body)
-	logger.Debug("Provisioning response body: %s", string(body))
+	// The body has the new secret, so only its status is logged
+	logger.Debug("Provisioning response status: %d", resp.StatusCode)
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("provisioning endpoint returned status %d: %s", resp.StatusCode, string(body))
