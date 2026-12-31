@@ -129,7 +129,7 @@ func runNewtMain(ctx context.Context) {
 
 	// Build TLS config for self-update (reuse same TLS parameters as websocket client)
 	var selfUpdateTLS *tls.Config
-	if resolvedCfg.TLSClientCert != "" || resolvedCfg.TLSPrivateKey != "" {
+	if resolvedCfg.TLSClientCert != "" || len(resolvedCfg.TLSClientCAs) > 0 || resolvedCfg.TLSPrivateKey != "" {
 		selfUpdateTLS, _ = websocket.BuildTLSConfig(
 			resolvedCfg.TLSClientCert,
 			resolvedCfg.TLSClientKey,
