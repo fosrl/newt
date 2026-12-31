@@ -79,7 +79,7 @@ func TestPublicIPv6Endpoint(t *testing.T) {
 
 func TestPublicIPv6EndpointNeedsIPv6SocketAndHolePunching(t *testing.T) {
 	setHostIPv6(t, netip.MustParseAddr("2606:4700::1"))
-	m, _ := newIPv6TestManager(t, "udp4") // as on Windows
+	m, _ := newIPv6TestManager(t, "udp4")
 	if got, ok := m.PublicIPv6Endpoint(context.Background()); ok {
 		t.Errorf("got %v with an IPv4-only socket", got)
 	}

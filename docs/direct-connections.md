@@ -36,8 +36,9 @@ Details that are easy to break:
   `ExitNode.Hostname` keeps the name, because the AAAA record can't be found from
   an IPv4 address. Without it, reflection never ran in newt, and only the NAT66
   test showed it.
-- `SupportsIPv6` is false for an IPv4-only socket, which is what olm has on
-  Windows.
+- On Windows, `SharedBind` has a socket for each address family (`SeparateIPv6Socket`
+  says why), both on the same port. `SupportsIPv6` is false if the IPv6 one couldn't be
+  opened.
 - If the user limits `localEndpointInterfaces`, an IPv6 address on an interface
   they left out isn't reported.
 

@@ -5,7 +5,6 @@ import (
 	"net/netip"
 	"runtime"
 
-	"github.com/fosrl/newt/bind"
 	"github.com/fosrl/newt/logger"
 	"github.com/fosrl/newt/network"
 	"github.com/fosrl/newt/util"
@@ -78,14 +77,9 @@ func (n *Newt) openDevice() error {
 		}
 		port = random
 	}
-	conn, err := wgdevice.ListenUDP(port)
+	socket, err := wgdevice.NewBind(port)
 	if err != nil {
 		return fmt.Errorf("create UDP socket: %w", err)
-	}
-	socket, err := bind.New(conn)
-	if err != nil {
-		conn.Close()
-		return err
 	}
 	n.dev, err = wgdevice.New(n.privateKey, socket, n.config.MTU, device.NewLogger(
 		util.MapToWireGuardLogLevel(n.loggerLevel),

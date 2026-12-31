@@ -26,13 +26,6 @@ func stubRoutesFrom(t *testing.T, v4 bool, v4Src netip.Addr, v6 bool) {
 	t.Cleanup(func() { probeRoute = orig })
 }
 
-func stubDemoteTranslated(t *testing.T, demote bool) {
-	t.Helper()
-	orig := demoteTranslatedIPv4
-	demoteTranslatedIPv4 = demote
-	t.Cleanup(func() { demoteTranslatedIPv4 = orig })
-}
-
 func ipStrings(ips []net.IP) []string {
 	out := make([]string, len(ips))
 	for i, ip := range ips {
@@ -130,7 +123,6 @@ func TestOrderCandidatesCLAT(t *testing.T) {
 
 	for _, src := range []string{"192.0.0.4", "192.0.0.2"} {
 		t.Run(src, func(t *testing.T) {
-			stubDemoteTranslated(t, true)
 			stubRoutesFrom(t, true, netip.MustParseAddr(src), true)
 			got := ipStrings(orderCandidates(ips))
 			if want := []string{"2001:db8::1", "192.0.2.1"}; !reflect.DeepEqual(got, want) {
@@ -141,7 +133,6 @@ func TestOrderCandidatesCLAT(t *testing.T) {
 
 	// No AAAA record: the translated IPv4 address is still used.
 	t.Run("A only", func(t *testing.T) {
-		stubDemoteTranslated(t, true)
 		stubRoutesFrom(t, true, netip.MustParseAddr("192.0.0.4"), true)
 		got := ipStrings(orderCandidates([]net.IP{net.ParseIP("192.0.2.1")}))
 		if want := []string{"192.0.2.1"}; !reflect.DeepEqual(got, want) {
@@ -149,19 +140,8 @@ func TestOrderCandidatesCLAT(t *testing.T) {
 		}
 	})
 
-	// Windows olm can only send IPv4, so the CLAT is treated as native there.
-	t.Run("not demoted", func(t *testing.T) {
-		stubDemoteTranslated(t, false)
-		stubRoutesFrom(t, true, netip.MustParseAddr("192.0.0.4"), true)
-		got := ipStrings(orderCandidates(ips))
-		if want := []string{"192.0.2.1", "2001:db8::1"}; !reflect.DeepEqual(got, want) {
-			t.Errorf("orderCandidates = %v, want %v", got, want)
-		}
-	})
-
 	// 192.0.0.8 is just outside 192.0.0.0/29.
 	t.Run("outside the CLAT range", func(t *testing.T) {
-		stubDemoteTranslated(t, true)
 		stubRoutesFrom(t, true, netip.MustParseAddr("192.0.0.8"), true)
 		got := ipStrings(orderCandidates(ips))
 		if want := []string{"192.0.2.1", "2001:db8::1"}; !reflect.DeepEqual(got, want) {

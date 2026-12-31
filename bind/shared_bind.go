@@ -4,6 +4,7 @@ package bind
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"maps"
 	"net"
@@ -112,6 +113,34 @@ func (e *Endpoint) SrcToString() string {
 	return ""
 }
 
+// SeparateIPv6Socket is whether a SharedBind needs a socket for each address family
+// (see SetIPv6Conn) instead of a dual-stack one. On Windows, an adapter of another
+// VPN can make Windows pick its IPv6 address as the source of packets a dual-stack
+// socket sends to an IPv4 address, and then reject them with WSAEINVAL. See
+// https://github.com/fosrl/olm/issues/134. wireguard-go has two sockets as well.
+const SeparateIPv6Socket = runtime.GOOS == "windows"
+
+// AddIPv6Socket opens the separate IPv6 socket on the bind's port, where the system
+// needs one. prepare, if not nil, is called with it before anything is sent. IPv4 works
+// without this socket, so a failure (the host may have IPv6 turned off) is only logged.
+func (b *SharedBind) AddIPv6Socket(prepare func(*net.UDPConn)) {
+	if !SeparateIPv6Socket {
+		return
+	}
+	conn, err := net.ListenUDP("udp6", &net.UDPAddr{IP: net.IPv6unspecified, Port: int(b.GetPort())})
+	if err != nil {
+		logger.Warn("Continuing without IPv6, could not open a UDP socket for it: %v", err)
+		return
+	}
+	if prepare != nil {
+		prepare(conn)
+	}
+	if err := b.SetIPv6Conn(conn); err != nil {
+		_ = conn.Close()
+		logger.Warn("Continuing without IPv6: %v", err)
+	}
+}
+
 // SharedBind is a thread-safe UDP bind that can be shared between WireGuard
 // and hole punch senders. It wraps a single UDP connection and implements
 // reference counting to prevent premature closure.
@@ -122,6 +151,11 @@ type SharedBind struct {
 
 	// The underlying UDP connection (for hole-punched clients)
 	udpConn *net.UDPConn
+
+	// The socket for IPv6 where udpConn is IPv4-only, otherwise nil. See
+	// SeparateIPv6Socket.
+	udpConn6  *net.UDPConn
+	readsIPv6 bool // Open returned a receive function for udpConn6
 
 	// IPv4 and IPv6 packet connections for advanced features
 	ipv4PC *ipv4.PacketConn
@@ -190,6 +224,9 @@ func (b *SharedBind) SetReflectCallback(callback ReflectCallback) {
 
 // SupportsIPv6 reports whether the socket can send and receive IPv6.
 func (b *SharedBind) SupportsIPv6() bool {
+	if b.GetIPv6Conn() != nil {
+		return true
+	}
 	conn := b.GetUDPConn()
 	if conn == nil {
 		return false
@@ -390,6 +427,10 @@ func (b *SharedBind) closeConnection() error {
 		err = b.udpConn.Close()
 		b.udpConn = nil
 	}
+	if b.udpConn6 != nil {
+		err = errors.Join(err, b.udpConn6.Close())
+		b.udpConn6 = nil
+	}
 
 	b.ipv4PC = nil
 	b.ipv6PC = nil
@@ -420,6 +461,47 @@ func (b *SharedBind) GetUDPConn() *net.UDPConn {
 	return b.udpConn
 }
 
+// GetIPv6Conn returns the socket set with SetIPv6Conn, or nil if there is none.
+// The caller must not close it.
+func (b *SharedBind) GetIPv6Conn() *net.UDPConn {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.udpConn6
+}
+
+// SetIPv6Conn gives the bind a second socket, which must be IPv6-only and on the
+// same port. IPv6 then goes through it and everything else through the first one. It
+// replaces the one set before; nil only closes that one.
+//
+// WireGuard asks for the receive functions once, so the first call has to come
+// before Open. Later ones, after a CloseSocket, may replace the socket.
+func (b *SharedBind) SetIPv6Conn(conn *net.UDPConn) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed.Load() {
+		return net.ErrClosed
+	}
+	if conn != nil && b.recvFuncs != nil && !b.readsIPv6 {
+		return errors.New("the bind was opened without an IPv6 socket")
+	}
+	if b.udpConn6 != nil {
+		b.udpConn6.Close()
+	}
+	b.udpConn6 = conn
+	b.rebindingCond.Broadcast()
+	return nil
+}
+
+// connFor returns the socket for packets to addr, nil while there is none.
+func (b *SharedBind) connFor(addr netip.Addr) *net.UDPConn {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if b.udpConn6 != nil && addr.Is6() && !addr.Is4In6() {
+		return b.udpConn6
+	}
+	return b.udpConn
+}
+
 // GetRefCount returns the current reference count (for debugging)
 func (b *SharedBind) GetRefCount() int32 {
 	return b.refCount.Load()
@@ -438,7 +520,8 @@ func (b *SharedBind) GetPort() uint16 {
 	return b.port
 }
 
-// CloseSocket closes the underlying UDP connection to release the port,
+// CloseSocket closes the underlying UDP connection to release the port, and the
+// IPv6 one if there is one (set a new one with SetIPv6Conn),
 // but keeps the SharedBind in a state where it can accept a new connection via Rebind.
 // This allows the caller to close the old socket first, then bind a new socket
 // to the same port before calling Rebind.
@@ -465,6 +548,10 @@ func (b *SharedBind) CloseSocket() (uint16, error) {
 		logger.Debug("Closing UDP connection to release port %d (rebinding)", port)
 		b.udpConn.Close()
 		b.udpConn = nil
+	}
+	if b.udpConn6 != nil {
+		b.udpConn6.Close()
+		b.udpConn6 = nil
 	}
 
 	return port, nil
@@ -552,10 +639,7 @@ func (b *SharedBind) WriteToUDP(data []byte, addr *net.UDPAddr) (int, error) {
 		return 0, net.ErrClosed
 	}
 
-	b.mu.RLock()
-	conn := b.udpConn
-	b.mu.RUnlock()
-
+	conn := b.connFor(addr.AddrPort().Addr())
 	if conn == nil {
 		return 0, net.ErrClosed
 	}
@@ -630,21 +714,34 @@ func (b *SharedBind) Open(uport uint16) ([]wgConn.ReceiveFunc, uint16, error) {
 		b.prepareBatches()
 	}
 
-	// Create receive functions - one for socket, one for netstack
-	recvFuncs := make([]wgConn.ReceiveFunc, 0, 2)
+	// Create receive functions - one for each socket, one for netstack
+	recvFuncs := make([]wgConn.ReceiveFunc, 0, 3)
 
 	// Add socket receive function (reads from physical UDP socket)
-	recvFuncs = append(recvFuncs, b.makeReceiveSocket())
+	recvFuncs = append(recvFuncs, b.makeReceiveSocket(false))
 
 	// Add netstack receive function (reads from injected packets channel)
 	recvFuncs = append(recvFuncs, b.makeReceiveNetstack())
+
+	b.readsIPv6 = b.udpConn6 != nil
+	if b.readsIPv6 {
+		recvFuncs = append(recvFuncs, b.makeReceiveSocket(true))
+	}
 
 	b.recvFuncs = recvFuncs
 	return recvFuncs, b.port, nil
 }
 
-// makeReceiveSocket creates a receive function for physical UDP socket packets
-func (b *SharedBind) makeReceiveSocket() wgConn.ReceiveFunc {
+// makeReceiveSocket creates a receive function for physical UDP socket packets,
+// from the separate IPv6 socket if ipv6Socket is set.
+func (b *SharedBind) makeReceiveSocket(ipv6Socket bool) wgConn.ReceiveFunc {
+	// Called with b.mu held
+	socket := func() (*net.UDPConn, *ipv4.PacketConn) {
+		if ipv6Socket {
+			return b.udpConn6, nil
+		}
+		return b.udpConn, b.ipv4PC
+	}
 	// Retry state for transient read errors. wireguard-go calls a ReceiveFunc
 	// from a single goroutine, so this closure state needs no locking.
 	var (
@@ -659,8 +756,7 @@ func (b *SharedBind) makeReceiveSocket() wgConn.ReceiveFunc {
 			}
 
 			b.mu.RLock()
-			conn := b.udpConn
-			pc := b.ipv4PC
+			conn, pc := socket()
 			b.mu.RUnlock()
 
 			if conn == nil {
@@ -669,9 +765,13 @@ func (b *SharedBind) makeReceiveSocket() wgConn.ReceiveFunc {
 					return 0, net.ErrClosed
 				}
 
-				// Wait for rebind to complete
+				// Wait for rebind to complete. The IPv6 socket may stay away
+				// longer, if it couldn't be opened again.
 				b.mu.Lock()
-				for b.rebinding && !b.closed.Load() {
+				for !b.closed.Load() {
+					if conn, _ := socket(); conn != nil {
+						break
+					}
 					logger.Debug("Receive goroutine waiting for socket rebind to complete")
 					b.rebindingCond.Wait()
 				}
@@ -703,7 +803,7 @@ func (b *SharedBind) makeReceiveSocket() wgConn.ReceiveFunc {
 				// Check if this error is due to rebinding
 				b.mu.RLock()
 				rebinding := b.rebinding
-				current := b.udpConn
+				current, _ := socket()
 				b.mu.RUnlock()
 
 				if rebinding {
@@ -922,11 +1022,7 @@ func (b *SharedBind) handleMagicPacket(data []byte, addr *net.UDPAddr) bool {
 		copy(response[len(MagicTestResponse):], echoData)
 
 		// Send response back to sender
-		b.mu.RLock()
-		conn := b.udpConn
-		b.mu.RUnlock()
-
-		if conn != nil {
+		if conn := b.connFor(addr.AddrPort().Addr()); conn != nil {
 			_, _ = conn.WriteToUDP(response, addr)
 		}
 
@@ -1028,10 +1124,7 @@ func (b *SharedBind) Send(bufs [][]byte, ep wgConn.Endpoint) error {
 	}
 
 	// Send through the physical UDP socket (for hole-punched clients)
-	b.mu.RLock()
-	conn := b.udpConn
-	b.mu.RUnlock()
-
+	conn := b.connFor(destAddrPort.Addr())
 	if conn == nil {
 		return net.ErrClosed
 	}

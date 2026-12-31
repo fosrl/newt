@@ -3,7 +3,6 @@ package util
 import (
 	"net"
 	"net/netip"
-	"runtime"
 )
 
 // translatedIPv4Prefix is 192.0.0.0/29 (RFC 7335), the range a host's own
@@ -44,12 +43,6 @@ func HasRoute(ip net.IP) bool {
 	return ok
 }
 
-// demoteTranslatedIPv4 is whether IPv4 reached through a CLAT or DS-Lite
-// (see translatedIPv4Prefix) ranks below native IPv6. Not on Windows: olm
-// binds its shared socket IPv4-only there (see olm's sharedBindNetwork), so
-// it could not send to the IPv6 address this would pick.
-var demoteTranslatedIPv4 = runtime.GOOS != "windows"
-
 // isTranslatedIPv4 reports whether src, the local address of an IPv4 route,
 // belongs to a CLAT or DS-Lite.
 func isTranslatedIPv4(src netip.Addr) bool {
@@ -61,7 +54,7 @@ func isTranslatedIPv4(src netip.Addr) bool {
 //  1. IPv4 with a native route
 //  2. IPv6 with a route
 //  3. IPv4 whose route goes through a CLAT or DS-Lite (see
-//     translatedIPv4Prefix); on Windows these rank with group 1
+//     translatedIPv4Prefix)
 //  4. IPv4 without a route
 //  5. IPv6 without a route
 //
@@ -98,7 +91,7 @@ func orderCandidates(ips []net.IP) []net.IP {
 		isV4 := ip.To4() != nil
 		src, routed := probeRoute(ip)
 		switch {
-		case isV4 && routed && demoteTranslatedIPv4 && isTranslatedIPv4(src):
+		case isV4 && routed && isTranslatedIPv4(src):
 			v4Translated = append(v4Translated, ip)
 		case isV4 && routed:
 			v4Native = append(v4Native, ip)
