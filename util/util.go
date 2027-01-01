@@ -9,6 +9,7 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"time"
 
 	mathrand "math/rand/v2"
 
@@ -40,6 +41,11 @@ func splitDomainHostPort(domain string) (host, port string, literalIP net.IP) {
 	return host, port, net.ParseIP(cleanHost)
 }
 
+// dnsLookupTimeout bounds a lookup against one DNS server. Without it a server
+// that never answers, such as one from the network the device just left,
+// holds a lookup for up to 20 seconds.
+const dnsLookupTimeout = 3 * time.Second
+
 // resolveIPs looks up every address (all families) for host, preferring the
 // given upstream DNS servers (each queried directly over UDP) when provided.
 // If every upstream server is unreachable - e.g. the only configured/system
@@ -70,14 +76,18 @@ func resolveIPs(host string, publicDNS []string) ([]net.IP, error) {
 				return d.DialContext(ctx, "udp", dnsAddr)
 			},
 		}
-		ips, err := resolver.LookupIP(context.Background(), "ip", host)
+		ctx, cancel := context.WithTimeout(context.Background(), dnsLookupTimeout)
+		ips, err := resolver.LookupIP(ctx, "ip", host)
+		cancel()
 		if err == nil {
 			return ips, nil
 		}
 		lastErr = err
 	}
 
-	if ips, err := net.LookupIP(host); err == nil {
+	ctx, cancel := context.WithTimeout(context.Background(), dnsLookupTimeout)
+	defer cancel()
+	if ips, err := net.DefaultResolver.LookupIP(ctx, "ip", host); err == nil {
 		logger.Debug("All upstream DNS servers failed to resolve %s (%v), falling back to platform resolver", host, lastErr)
 		return ips, nil
 	}
