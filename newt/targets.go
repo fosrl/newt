@@ -98,7 +98,10 @@ func (n *Newt) updateTargets(pm *proxy.ProxyManager, action string, tunnelIP str
 				}
 			}
 
-			pm.AddTarget(proto, tunnelIP, port, processedTarget)
+			if err := pm.AddTarget(proto, tunnelIP, port, processedTarget); err != nil {
+				logger.Error("Failed to add target: %v", err)
+				return err
+			}
 
 		case "remove":
 			logger.Info("Removing target with port %d", port)

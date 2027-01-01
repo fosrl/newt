@@ -339,7 +339,19 @@ func (pm *ProxyManager) AddTarget(proto, listenIP string, port int, targetAddr s
 	}
 
 	if pm.running {
-		return pm.startTarget(proto, listenIP, port, targetAddr)
+		if err := pm.startTarget(proto, listenIP, port, targetAddr); err != nil {
+			// Roll back the map entry written above: leaving it in place
+			// makes handleSync believe the port is already served, so a
+			// failed listen (e.g. gVisor "port is in use" on immediate
+			// rebind) would never be retried (#455).
+			switch proto {
+			case "tcp":
+				delete(pm.tcpTargets[listenIP], port)
+			case "udp":
+				delete(pm.udpTargets[listenIP], port)
+			}
+			return err
+		}
 	} else {
 		logger.Debug("Not adding target because not running")
 	}

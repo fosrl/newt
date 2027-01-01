@@ -2,6 +2,8 @@ package proxy
 
 import (
 	"context"
+	"fmt"
+	"net"
 	"net/netip"
 	"os"
 	"strings"
@@ -85,4 +87,38 @@ func countAcceptErrors(t *testing.T, path string) int {
 		}
 	}
 	return count
+}
+
+// TestAddTargetRollsBackOnListenFailure verifies that when the listen in
+// startTarget fails (e.g. gVisor reports "port is in use" on an immediate
+// rebind), AddTarget returns the error and does not leave a phantom entry
+// in tcpTargets. A phantom entry makes handleSync skip re-adding the port
+// forever, leaving the resource with no listener (#455).
+func TestAddTargetRollsBackOnListenFailure(t *testing.T) {
+	if _, err := telemetry.Init(context.Background(), telemetry.Config{ServiceName: "test"}); err != nil {
+		t.Fatalf("telemetry.Init: %v", err)
+	}
+
+	pm := NewProxyManagerNative("127.0.0.1")
+	const listenIP = "127.0.0.1"
+	const port = 53406
+
+	// Occupy the port so the target listen must fail.
+	occupier, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+	if err != nil {
+		t.Fatalf("occupy port: %v", err)
+	}
+	defer occupier.Close()
+
+	pm.running = true
+
+	err = pm.AddTarget("tcp", listenIP, port, "127.0.0.1:9999")
+	if err == nil {
+		t.Fatalf("AddTarget succeeded on an occupied port; want listen error")
+	}
+
+	tcpTargets, _ := pm.GetTargets()
+	if _, exists := tcpTargets[listenIP][port]; exists {
+		t.Fatalf("phantom tcpTargets entry for %s:%d after failed listen; handleSync would skip re-adding it", listenIP, port)
+	}
 }
