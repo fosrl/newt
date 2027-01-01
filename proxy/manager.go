@@ -24,6 +24,7 @@ const (
 	errUnsupportedProtoFmt = "unsupported protocol: %s"
 	maxUDPPacketSize       = 65507 // Maximum UDP packet size
 	defaultUDPIdleTimeout  = 90 * time.Second
+	tcpHalfCloseTimeout    = 60 * time.Second // Same as tcpWaitTimeout in netstack2
 )
 
 // udpBufferPool provides reusable buffers for UDP packet handling.
@@ -713,21 +714,32 @@ func (pm *ProxyManager) handleTCPProxy(listener *managedListener, targetAddr str
 				defer wg.Done()
 				cw := &countingWriter{ctx: context.Background(), w: target, set: ent.attrInTCP, pm: pm, ent: ent, out: false, proto: "tcp"}
 				_, _ = io.Copy(cw, accepted)
-				_ = target.Close()
+				halfClose(target)
 			}(entry)
 
 			go func(ent *tunnelEntry) {
 				defer wg.Done()
 				cw := &countingWriter{ctx: context.Background(), w: accepted, set: ent.attrOutTCP, pm: pm, ent: ent, out: true, proto: "tcp"}
 				_, _ = io.Copy(cw, target)
-				_ = accepted.Close()
+				halfClose(accepted)
 			}(entry)
 
 			wg.Wait()
+			_ = target.Close()
+			_ = accepted.Close()
 			telemetry.ObserveProxyConnectionDuration(context.Background(), tunnelID, "tcp", "success", time.Since(connStart).Seconds())
 			telemetry.IncProxyConnectionEvent(context.Background(), tunnelID, "tcp", telemetry.ProxyConnectionClosed)
 		}(tunnelID, conn)
 	}
+}
+
+// halfClose tells conn that no more data is coming, but leaves its other
+// direction open so that a reply still on its way isn't cut off.
+func halfClose(conn net.Conn) {
+	if cw, ok := conn.(interface{ CloseWrite() error }); ok {
+		_ = cw.CloseWrite()
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(tcpHalfCloseTimeout))
 }
 
 func (pm *ProxyManager) handleUDPProxy(conn *managedPacketConn, targetAddr string) {
