@@ -4,9 +4,9 @@ go 1.27.0
 
 require (
 	github.com/coder/websocket v1.8.17
-	github.com/creack/pty v1.1.24
+	github.com/creack/pty v1.1.25
 	github.com/fsnotify/fsnotify v1.10.1
-	github.com/gaissmai/bart v0.32.0
+	github.com/gaissmai/bart v0.32.2
 	github.com/go-crypt/crypt v0.14.15
 	github.com/go-crypt/x v0.5.0
 	github.com/gorilla/websocket v1.5.4-0.20250319132907-e064f32e3674
